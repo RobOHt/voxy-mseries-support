@@ -33,6 +33,20 @@ import static org.lwjgl.opengl.GL11C.glTexParameteri;
 import static org.lwjgl.opengl.GL11C.glDeleteTextures;
 import static org.lwjgl.opengl.GL11C.glGenTextures;
 import static org.lwjgl.opengl.GL12C.GL_CLAMP_TO_EDGE;
+import static org.lwjgl.opengl.GL11C.GL_COLOR_LOGIC_OP;
+import static org.lwjgl.opengl.GL11C.GL_COLOR_WRITEMASK;
+import static org.lwjgl.opengl.GL11C.GL_SCISSOR_TEST;
+import static org.lwjgl.opengl.GL11C.GL_STENCIL_TEST;
+import static org.lwjgl.opengl.GL11C.GL_STENCIL_WRITEMASK;
+import static org.lwjgl.opengl.GL11C.glColorMask;
+import static org.lwjgl.opengl.GL11C.glGetBooleanv;
+import static org.lwjgl.opengl.GL11C.glStencilMask;
+import static org.lwjgl.opengl.GL14C.GL_FUNC_ADD;
+import static org.lwjgl.opengl.GL20C.GL_BLEND_EQUATION_ALPHA;
+import static org.lwjgl.opengl.GL20C.GL_BLEND_EQUATION_RGB;
+import static org.lwjgl.opengl.GL20C.glBlendEquationSeparate;
+import static org.lwjgl.opengl.GL33C.GL_SAMPLER_BINDING;
+import static org.lwjgl.opengl.GL33C.glBindSampler;
 import static org.lwjgl.opengl.GL11C.GL_DEPTH_FUNC;
 import static org.lwjgl.opengl.GL11C.GL_DEPTH_WRITEMASK;
 import static org.lwjgl.opengl.GL11C.GL_LEQUAL;
@@ -170,19 +184,27 @@ public final class IOSurfaceBridgeCompositor {
     private static int gbufferFrameCounter;
 
     /**
-     * Default is the opaque glBlitFramebuffer composite: the bridge (fog
-     * clear + LOD) replaces MC's far field wholesale. The 2026-06-09 attempt
-     * to default the alpha-discard shader composite ("Fix A": undrawn pixels
-     * keep MC's backdrop) FAILED in-game on MC 1.21.11: at the head of
-     * Sodium's SOLID pass the main RT does NOT contain the rendered sky —
-     * discarded pixels exposed the cleared-black buffer (black sky at noon,
-     * clouds intact since they draw later) and opaque land LOD vanished too.
-     * Until the composite is depth/sky-order aware, the blit + temporally
-     * smoothed fog (VoxyRenderSystem.smoothFogParameters — the actual fix
-     * for the eye-crossing fog strobe) is the stable combination.
-     * VOXY_COMPOSITE_SHADER=1 opts back into the experimental shader path.
+     * Default is the sky-preserving premultiplied-alpha shader composite
+     * ({@code USE_BLIT = false}): the Metal bridge clears to transparent black
+     * {@code (0, 0, 0, 0)}, opaque LOD terrain writes alpha 1.0, translucent
+     * LOD water and Metal LOD clouds accumulate premultiplied alpha, and GL
+     * blends the bridge over MC's main RT with {@code (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)}
+     * while discarding empty sky pixels ({@code c.a <= 0.001}). This preserves
+     * MC 1.21.11's real sky, sun, moon, stars, and custom skyboxes.
+     *
+     * <p>The June 2026 attempt ("Fix A", 24ef75bc) failed with a solid black
+     * sky and vanished LODs because Sodium leaves a mipmapped GL sampler
+     * object bound on {@code GL_TEXTURE0}, making {@code GL_TEXTURE_RECTANGLE}
+     * incomplete so GLSL returned opaque black {@code (0, 0, 0, 1)}. Unbinding
+     * sampler 0 ({@code glBindSampler(0, 0)}) and sanitising scissor, stencil,
+     * color mask, and blend equation fixes it.
+     *
+     * <p>Kill switch: {@code VOXY_COMPOSITE_SHADER=0} or
+     * {@code VOXY_COMPOSITE_BLIT=1} restores the legacy opaque
+     * {@code glBlitFramebuffer} path.
      */
-    public static final boolean USE_BLIT = !"1".equals(System.getenv("VOXY_COMPOSITE_SHADER"));
+    public static final boolean USE_BLIT = "0".equals(System.getenv("VOXY_COMPOSITE_SHADER"))
+            || "1".equals(System.getenv("VOXY_COMPOSITE_BLIT"));
 
     /**
      * Lever C (2026-09-25): re-specify each IOSurface into its GL rect
@@ -241,37 +263,47 @@ public final class IOSurfaceBridgeCompositor {
     private static void composite0(IOSurfaceBridge bridge, boolean useBlit) {
         if (disabled || bridge == null || bridge.ioSurfaceHandle() == 0) return;
 
-        // Per-IOSurface cached GL texture (supports double-buffered async bridges
-        // without deleting/recreating the GL texture every frame).
-        int tex = acquireAuxRectTex0(bridge);
-        if (tex == 0) {
-            disabled = true;
-            return;
-        }
-
         var mc = Minecraft.getInstance();
         var mainRT = mc.getMainRenderTarget();
         int fbw = mainRT.width;
         int fbh = mainRT.height;
 
-        int prevReadFb = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
-        int prevDrawFb = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
-
         int mcDrawFbo = resolveMcMainFbo(mainRT);
         if (mcDrawFbo <= 0) {
             return;
         }
+        compositeToFbo(bridge, mcDrawFbo, fbw, fbh, useBlit);
+    }
+
+    /**
+     * Core composite entry point targeting an explicit GL draw FBO. Package-private
+     * so headless Metal+GL regression tests can exercise the exact production
+     * shader, sampler-unbind, and premultiplied-alpha blend path.
+     */
+    static boolean compositeToFbo(IOSurfaceBridge bridge, int mcDrawFbo, int fbw, int fbh, boolean useBlit) {
+        if (disabled || bridge == null || bridge.ioSurfaceHandle() == 0 || mcDrawFbo <= 0) return false;
+
+        // Per-IOSurface cached GL texture (supports double-buffered async bridges
+        // without deleting/recreating the GL texture every frame).
+        int tex = acquireAuxRectTex0(bridge);
+        if (tex == 0) {
+            disabled = true;
+            return false;
+        }
+
+        int prevReadFb = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
+        int prevDrawFb = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
 
         if (useBlit) {
             int srcFbo = getOrCreateCompositeFbo(bridge.ioSurfaceHandle(), tex);
             if (srcFbo == 0) {
                 disabled = true;
-                return;
+                return false;
             }
             glBindFramebuffer(org.lwjgl.opengl.GL30C.GL_DRAW_FRAMEBUFFER, mcDrawFbo);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
             // Y-flip: Metal textures are top-left origin, GL framebuffers bottom-left.
-            org.lwjgl.opengl.GL30C.glBlitFramebuffer(0, 0, fbw, fbh,
+            org.lwjgl.opengl.GL30C.glBlitFramebuffer(0, 0, bridge.width(), bridge.height(),
                               0, fbh, fbw, 0,
                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFb);
@@ -281,15 +313,16 @@ public final class IOSurfaceBridgeCompositor {
             if ((blitFrameCounter % 600) == 1) {
                 Logger.info("IOSurfaceBridgeCompositor: blit to MC mainRT +IOSurface-resync (fbo=" + mcDrawFbo + ", prevDraw=" + prevDrawFb + ") size " + fbw + "x" + fbh + " frame=" + blitFrameCounter);
             }
-            return;
+            return true;
         }
 
-        // Alpha-discard shader composite. composite() runs inside Sodium's
-        // chunk render, so every state we touch is saved and restored
-        // bit-for-bit or Sodium's SOLID pass would draw with our program.
+        // Sky-preserving premultiplied-alpha shader composite. composite() runs
+        // at the head of Sodium's SOLID pass (after MC's sky pass has painted
+        // sky/sun/moon/stars into mainRT), so every touched GL state is saved
+        // and restored bit-for-bit.
         if (!ensureCompositeProgram()) {
             disabled = true;
-            return;
+            return false;
         }
         int prevProgram = glGetInteger(GL_CURRENT_PROGRAM);
         int prevVao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
@@ -298,41 +331,84 @@ public final class IOSurfaceBridgeCompositor {
         glGetIntegerv(GL_VIEWPORT, prevViewport);
         boolean prevBlend = glIsEnabled(GL_BLEND);
         boolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+        boolean prevDepthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
         boolean prevCull  = glIsEnabled(GL_CULL_FACE);
+        boolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+        boolean prevStencilTest = glIsEnabled(GL_STENCIL_TEST);
+        int prevStencilMask = glGetInteger(GL_STENCIL_WRITEMASK);
+        boolean prevColorLogicOp = glIsEnabled(GL_COLOR_LOGIC_OP);
         int prevBlendSrcRgb   = glGetInteger(GL_BLEND_SRC_RGB);
         int prevBlendDstRgb   = glGetInteger(GL_BLEND_DST_RGB);
         int prevBlendSrcAlpha = glGetInteger(GL_BLEND_SRC_ALPHA);
         int prevBlendDstAlpha = glGetInteger(GL_BLEND_DST_ALPHA);
+        int prevBlendEqRgb    = glGetInteger(GL_BLEND_EQUATION_RGB);
+        int prevBlendEqAlpha  = glGetInteger(GL_BLEND_EQUATION_ALPHA);
+        boolean prevMaskR, prevMaskG, prevMaskB, prevMaskA;
+        try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            var maskBuf = stack.malloc(4);
+            glGetBooleanv(GL_COLOR_WRITEMASK, maskBuf);
+            prevMaskR = maskBuf.get(0) != 0;
+            prevMaskG = maskBuf.get(1) != 0;
+            prevMaskB = maskBuf.get(2) != 0;
+            prevMaskA = maskBuf.get(3) != 0;
+        }
         glActiveTexture(GL_TEXTURE0);
         int prevTexRect = glGetInteger(GL_TEXTURE_BINDING_RECTANGLE);
+        int prevSampler0 = glGetInteger(GL_SAMPLER_BINDING);
+        // Critical: MC/Sodium binds GL sampler objects (with mipmap filtering
+        // or GL_REPEAT) to unit 0. Any such sampler makes GL_TEXTURE_RECTANGLE
+        // incomplete, causing GLSL to return opaque black (0, 0, 0, 1) — the
+        // exact root cause of the June 2026 black-sky / vanished-LOD failure.
+        glBindSampler(0, 0);
 
         glBindFramebuffer(org.lwjgl.opengl.GL30C.GL_DRAW_FRAMEBUFFER, mcDrawFbo);
         // Y-flip happens in the vertex shader's (1.0 - uv.y). Sampler2DRect
-        // takes texel coords (0..size), so uSize is the size in pixels.
+        // takes texel coords (0..bridge size), so uSize uses bridge dimensions.
         glViewport(0, 0, fbw, fbh);
         glDisable(GL_DEPTH_TEST);
+        glDepthMask(false);
         glDisable(GL_CULL_FACE);
-        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glStencilMask(0);
+        glDisable(GL_COLOR_LOGIC_OP);
+        glColorMask(true, true, true, true);
+        // Premultiplied-alpha over blend:
+        // - Empty sky (0,0,0,0) discards -> MC sky/sun/moon/stars untouched.
+        // - Opaque LOD (C, 1.0) -> C.
+        // - Semi-transparent LOD clouds / water (a*C, a) -> a*C + (1-a)*sky.
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
+                            GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
         glUseProgram(compositeProgram);
         glBindVertexArray(compositeVao);
         glBindTexture(GL_TEXTURE_RECTANGLE, tex);
         glUniform1i(uniformBridge, 0);
-        glUniform2f(uniformSize, (float) fbw, (float) fbh);
+        glUniform2f(uniformSize, (float) bridge.width(), (float) bridge.height());
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-        // Restore — order matters: rebind the texture target before
-        // switching active unit back, restore blend func before re-enabling
-        // BLEND so Sodium's next draw sees the right state.
+        // Restore — order matters: restore sampler + texture target before
+        // switching active unit back, restore blend equation & func before
+        // restoring BLEND enable so Sodium's next draw sees exact prior state.
+        glBindSampler(0, prevSampler0);
         glBindTexture(GL_TEXTURE_RECTANGLE, prevTexRect);
         glActiveTexture(prevActiveTex);
         glUseProgram(prevProgram);
         glBindVertexArray(prevVao);
+        glBlendEquationSeparate(prevBlendEqRgb, prevBlendEqAlpha);
         glBlendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb,
                             prevBlendSrcAlpha, prevBlendDstAlpha);
         if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-        if (prevDepth) glEnable(GL_DEPTH_TEST);
-        if (prevCull)  glEnable(GL_CULL_FACE);
+        glColorMask(prevMaskR, prevMaskG, prevMaskB, prevMaskA);
+        if (prevColorLogicOp) glEnable(GL_COLOR_LOGIC_OP); else glDisable(GL_COLOR_LOGIC_OP);
+        glStencilMask(prevStencilMask);
+        if (prevStencilTest) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        glDepthMask(prevDepthMask);
+        if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        if (prevCull)  glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         glBindFramebuffer(org.lwjgl.opengl.GL30C.GL_DRAW_FRAMEBUFFER, prevDrawFb);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFb);
@@ -341,6 +417,7 @@ public final class IOSurfaceBridgeCompositor {
         if ((blitFrameCounter % 600) == 1) {
             Logger.info("IOSurfaceBridgeCompositor: shader-composite to MC mainRT (fbo=" + mcDrawFbo + ", prevDraw=" + prevDrawFb + ") size " + fbw + "x" + fbh + " frame=" + blitFrameCounter);
         }
+        return true;
     }
 
     /**

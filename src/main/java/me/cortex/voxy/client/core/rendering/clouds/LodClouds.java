@@ -257,11 +257,12 @@ public final class LodClouds {
         if (broken) return "disabled after an error (see above)";
         if (texture == null) return "no cloud texture";
         if (!VoxyConfig.CONFIG.isRenderingEnabled()) return "Voxy is not rendering";
-        // The layer is drawn into the LOD colour bridge, which only the blit composite
-        // shows as is. With a shader pack the bridge is pack input (the pack draws its own
-        // clouds), so packs keep vanilla behaviour.
-        if (!IOSurfaceBridgeCompositor.USE_BLIT || IrisUtil.vxContractActive() || IrisUtil.irisGbufferInjectMode()) {
-            return "shader pack or non-blit composite";
+        // The layer is drawn into the LOD colour bridge, which the plain composite
+        // (sky-preserving shader or legacy blit) displays directly. With a shader
+        // pack the bridge is pack input (the pack draws its own clouds), so packs
+        // keep vanilla behaviour.
+        if (IrisUtil.vxContractActive() || IrisUtil.irisGbufferInjectMode()) {
+            return "shader pack active";
         }
         var mc = Minecraft.getInstance();
         CloudStatus status = mc.options.getCloudsType();

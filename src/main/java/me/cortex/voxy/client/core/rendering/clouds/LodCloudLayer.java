@@ -48,12 +48,15 @@ public final class LodCloudLayer {
     /** Cells marched per pixel before a grazing ray counts as a cloud wall. */
     private static final int MAX_MARCH_CELLS = 48;
 
-    /** Alpha blend for colour; the bridge's alpha is left as the LOD pass wrote it. */
+    /**
+     * Premultiplied-alpha over blend into the LOD colour bridge:
+     * over opaque LOD terrain (dstA=1) leaves alpha=1; over transparent sky
+     * clear (0,0,0,0) writes (srcA*rgb, srcA) so the GL shader compositor
+     * blends clouds cleanly over MC's real sky, sun, moon, and stars.
+     */
     private static final PipelineState STATE = new PipelineState(
             PipelineState.DepthState.TEST_NO_WRITE,
-            new PipelineState.BlendState(true,
-                    PipelineState.BlendFactor.SRC_ALPHA, PipelineState.BlendFactor.ONE_MINUS_SRC_ALPHA, PipelineState.BlendOp.ADD,
-                    PipelineState.BlendFactor.ZERO, PipelineState.BlendFactor.ONE, PipelineState.BlendOp.ADD),
+            PipelineState.BlendState.PREMULTIPLIED_ALPHA,
             PipelineState.RasterState.NO_CULL);
 
     private IGpuPipeline pipeline;

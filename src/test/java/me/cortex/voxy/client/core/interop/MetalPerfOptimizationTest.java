@@ -16,6 +16,16 @@ import java.util.*;
 import static org.lwjgl.opengl.GL11C.GL_RGBA8;
 import static org.lwjgl.opengl.GL30C.GL_DEPTH_COMPONENT32F;
 import static org.lwjgl.opengl.GL30C.GL_R32F;
+import static org.lwjgl.glfw.GLFW.*;
+import static org.lwjgl.opengl.GL11C.*;
+import static org.lwjgl.opengl.GL12C.GL_CLAMP_TO_EDGE;
+import static org.lwjgl.opengl.GL13C.GL_TEXTURE0;
+import static org.lwjgl.opengl.GL13C.glActiveTexture;
+import static org.lwjgl.opengl.GL14C.GL_MAX;
+import static org.lwjgl.opengl.GL14C.glBlendEquation;
+import static org.lwjgl.opengl.GL20C.GL_BLEND_EQUATION_RGB;
+import static org.lwjgl.opengl.GL30C.*;
+import static org.lwjgl.opengl.GL33C.*;
 
 /**
  * End-to-end Apple Silicon (M6) verification & benchmark suite for all
@@ -779,7 +789,7 @@ public final class MetalPerfOptimizationTest {
                             }
                         }
                     }
-                    System.out.println("PASS [8/8]: Full real Voxy pipeline (HOT+HiZ -> MDIC -> ICB==Direct cutout & sky-preserving discard -> R32F bound discard) verified across 5 frames!");
+                    System.out.println("PASS [8/9]: Full real Voxy pipeline (HOT+HiZ -> MDIC -> ICB==Direct cutout & sky-preserving discard -> R32F bound discard) verified across 5 frames!");
                 } finally {
                     hiz.free(); linear.close(); nearest.close(); depthTex.free(); colorDir.free(); colorIcb.free();
                     boundR32f.free(); lightTex.free(); atlas.free(); idxBuf.free(); colourBuf.free(); modelBuf.free();
@@ -789,8 +799,174 @@ public final class MetalPerfOptimizationTest {
                     icb.close(); dirPipe.close(); icbPipe.close(); cgPipe.close(); favPipe.close(); prepPipe.close(); travPipe.close();
                 }
             }
+
+            // === TEST 9: Sky-preserving Metal->GL IOSurface shader composite (sun + opaque LOD + premul cloud + hostile sampler) ===
+            {
+                if (!glfwInit()) throw new AssertionError("glfwInit failed");
+                long win = 0;
+                IOSurfaceBridge bridge = null;
+                IGpuPipeline opaqueQuadPipe = null;
+                IGpuPipeline cloudQuadPipe = null;
+                try {
+                    glfwDefaultWindowHints();
+                    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+                    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+                    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+                    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+                    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+                    win = glfwCreateWindow(64, 64, "voxy-compositor-test", 0L, 0L);
+                    if (win == 0L) throw new AssertionError("glfwCreateWindow failed");
+                    glfwMakeContextCurrent(win);
+                    org.lwjgl.opengl.GL.createCapabilities();
+
+                    if (IOSurfaceBridgeCompositor.USE_BLIT) {
+                        throw new AssertionError("Expected USE_BLIT=false by default (sky-preserving shader composite)");
+                    }
+
+                    final int CW = 64, CH = 64;
+                    bridge = IOSurfaceBridge.create(gpu.device(), CW, CH, IOSurfaceBridge.IOSurfaceFormat.BGRA8);
+                    String qVs = """
+                            #version 460 core
+                            layout(push_constant) uniform PC { vec4 rect; vec4 col; };
+                            void main() {
+                                vec2 uv = vec2((gl_VertexID & 1) != 0 ? 1.0 : 0.0, (gl_VertexID & 2) != 0 ? 1.0 : 0.0);
+                                vec2 p = mix(rect.xy, rect.zw, uv);
+                                gl_Position = vec4(p, 0.5, 1.0);
+                            }
+                            """;
+                    String qFs = """
+                            #version 460 core
+                            layout(push_constant) uniform PC { vec4 rect; vec4 col; };
+                            layout(location = 0) out vec4 outColor;
+                            void main() { outColor = col; }
+                            """;
+                    opaqueQuadPipe = gpu.createGraphicsPipeline(new GraphicsPipelineDesc(
+                            qVs, qFs, Map.of(), null, null, null, null, GL_RGBA8, VertexLayout.EMPTY,
+                            new PipelineState(PipelineState.DepthState.DISABLED, PipelineState.BlendState.OPAQUE, PipelineState.RasterState.NO_CULL),
+                            "CompositorTestOpaque"));
+                    cloudQuadPipe = gpu.createGraphicsPipeline(new GraphicsPipelineDesc(
+                            qVs, qFs, Map.of(), null, null, null, null, GL_RGBA8, VertexLayout.EMPTY,
+                            new PipelineState(PipelineState.DepthState.DISABLED, PipelineState.BlendState.PREMULTIPLIED_ALPHA, PipelineState.RasterState.NO_CULL),
+                            "CompositorTestCloud"));
+
+                    // Render on Metal into transparent-black bridge:
+                    // - Top-left (NDC x=[-1,0], y=[0,1]): empty (0,0,0,0) -> MUST preserve yellow sun!
+                    // - Bottom-left (NDC x=[-1,0], y=[-1,0]): opaque green LOD (0.0, 0.8, 0.2, 1.0)
+                    // - Top-right (NDC x=[0,1], y=[0,1]): semi-transparent white cloud (1,1,1,0.5) via LodCloudLayer blend
+                    try (RenderEncoder enc = gpu.beginRenderPass(RenderPassDesc.builder(CW, CH)
+                            .clearColor(bridge.asGpuTexture(), 0f, 0f, 0f, 0f).build());
+                         var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+                        enc.setViewport(0, 0, CW, CH, 0f, 1f);
+                        long pc = stack.nmalloc(16, 32);
+                        // Bottom-left opaque green LOD
+                        MemoryUtil.memPutFloat(pc +  0, -1f); MemoryUtil.memPutFloat(pc +  4, -1f);
+                        MemoryUtil.memPutFloat(pc +  8,  0f); MemoryUtil.memPutFloat(pc + 12,  0f);
+                        MemoryUtil.memPutFloat(pc + 16,  0f); MemoryUtil.memPutFloat(pc + 20, 0.8f);
+                        MemoryUtil.memPutFloat(pc + 24, 0.2f); MemoryUtil.memPutFloat(pc + 28, 1.0f);
+                        enc.setPipeline(opaqueQuadPipe);
+                        enc.setBytes(0, pc, 32);
+                        enc.draw(RenderEncoder.PRIMITIVE_TRIANGLE_STRIP, 0, 4, 1, 0);
+                        // Top-right semi-transparent white cloud
+                        MemoryUtil.memPutFloat(pc +  0, 0f); MemoryUtil.memPutFloat(pc +  4, 0f);
+                        MemoryUtil.memPutFloat(pc +  8, 1f); MemoryUtil.memPutFloat(pc + 12, 1f);
+                        MemoryUtil.memPutFloat(pc + 16, 1f); MemoryUtil.memPutFloat(pc + 20, 1f);
+                        MemoryUtil.memPutFloat(pc + 24, 1f); MemoryUtil.memPutFloat(pc + 28, 0.5f);
+                        enc.setPipeline(cloudQuadPipe);
+                        enc.setBytes(0, pc, 32);
+                        enc.draw(RenderEncoder.PRIMITIVE_TRIANGLE_STRIP, 0, 4, 1, 0);
+                    }
+                    gpu.submit();
+                    IOSurfaceBridgeCompositor.markBridgesWritten();
+
+                    // Build GL FBO representing MC's mainRT painted with bright yellow sun (1.0, 0.9, 0.1, 1.0)
+                    int dstTex = glGenTextures();
+                    glBindTexture(GL_TEXTURE_2D, dstTex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, CW, CH, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0L);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    int mcFbo = glGenFramebuffers();
+                    glBindFramebuffer(GL_FRAMEBUFFER, mcFbo);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dstTex, 0);
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                        throw new AssertionError("Test GL FBO incomplete");
+                    }
+                    glViewport(0, 0, CW, CH);
+                    glClearColor(1.0f, 0.9f, 0.1f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+                    // Poison GL state the way Sodium/MC does: mipmapped+repeat sampler on unit 0,
+                    // tiny scissor, false colorMask, GL_MAX blend equation.
+                    int hostileSampler = glGenSamplers();
+                    glSamplerParameteri(hostileSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                    glSamplerParameteri(hostileSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glSamplerParameteri(hostileSampler, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                    glSamplerParameteri(hostileSampler, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindSampler(0, hostileSampler);
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(0, 0, 1, 1);
+                    glColorMask(false, false, false, false);
+                    glBlendEquation(GL_MAX);
+
+                    boolean ok = IOSurfaceBridgeCompositor.compositeToFbo(bridge, mcFbo, CW, CH, false);
+                    if (!ok) throw new AssertionError("compositeToFbo returned false");
+
+                    // Verify hostile GL state was restored bit-for-bit
+                    if (glGetInteger(GL_SAMPLER_BINDING) != hostileSampler) throw new AssertionError("Sampler 0 not restored");
+                    if (!glIsEnabled(GL_SCISSOR_TEST)) throw new AssertionError("GL_SCISSOR_TEST not restored");
+                    if (glGetInteger(GL_BLEND_EQUATION_RGB) != GL_MAX) throw new AssertionError("GL_BLEND_EQUATION_RGB not restored");
+                    try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+                        var cm = stack.malloc(4);
+                        glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+                        if (cm.get(0) != 0 || cm.get(1) != 0 || cm.get(2) != 0 || cm.get(3) != 0) {
+                            throw new AssertionError("GL_COLOR_WRITEMASK not restored");
+                        }
+                    }
+
+                    // Read back composited GL FBO pixels
+                    glDisable(GL_SCISSOR_TEST);
+                    glColorMask(true, true, true, true);
+                    glBindSampler(0, 0);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, mcFbo);
+                    java.nio.ByteBuffer fb = MemoryUtil.memAlloc(CW * CH * 4);
+                    try {
+                        glReadPixels(0, 0, CW, CH, GL_RGBA, GL_UNSIGNED_BYTE, fb);
+                        // 1) Top-left (GL x=16, y=48): yellow sun (255, 230, 26)
+                        assertPixelNear(fb, CW, 16, 48, 255, 230, 26, 4, "Sky/sun preservation");
+                        // 2) Bottom-left (GL x=16, y=16): opaque green LOD (0, 204, 51)
+                        assertPixelNear(fb, CW, 16, 16, 0, 204, 51, 4, "Opaque green LOD");
+                        // 3) Top-right (GL x=48, y=48): 50% white cloud blended over yellow sun = (255, 242, 140)
+                        assertPixelNear(fb, CW, 48, 48, 255, 242, 140, 5, "Premultiplied cloud over sun");
+                    } finally {
+                        MemoryUtil.memFree(fb);
+                    }
+
+                    glDeleteSamplers(hostileSampler);
+                    glDeleteFramebuffers(mcFbo);
+                    glDeleteTextures(dstTex);
+                    IOSurfaceBridgeCompositor.releaseSession();
+                    System.out.println("PASS [9/9]: Sky-preserving IOSurface shader composite (sun preserved + opaque LOD + premul cloud + hostile sampler unbind & restore) verified on real Metal+GL!");
+                } finally {
+                    if (cloudQuadPipe != null) cloudQuadPipe.close();
+                    if (opaqueQuadPipe != null) opaqueQuadPipe.close();
+                    if (bridge != null) bridge.close();
+                    if (win != 0L) glfwDestroyWindow(win);
+                    glfwTerminate();
+                }
+            }
         } finally {
             gpu.shutdown();
+        }
+    }
+
+    private static void assertPixelNear(java.nio.ByteBuffer fb, int w, int x, int y,
+                                        int er, int eg, int eb, int tol, String label) {
+        int off = (y * w + x) * 4;
+        int r = fb.get(off) & 0xFF, g = fb.get(off + 1) & 0xFF, b = fb.get(off + 2) & 0xFF, a = fb.get(off + 3) & 0xFF;
+        if (Math.abs(r - er) > tol || Math.abs(g - eg) > tol || Math.abs(b - eb) > tol) {
+            throw new AssertionError(String.format("%s at (%d,%d): got RGBA(%d,%d,%d,%d), expected RGB(%d,%d,%d) ±%d",
+                    label, x, y, r, g, b, a, er, eg, eb, tol));
         }
     }
 

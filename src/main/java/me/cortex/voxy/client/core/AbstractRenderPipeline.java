@@ -895,26 +895,54 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         // commandGen prepass), or vertex shader clips all geometry. Restored
         // dark clear so day-to-day play isn't magenta-flooded; the rendering
         // pipeline diagnosis continues in MDIC + buildDrawCalls.
-        float clearR = 0.02f;
-        float clearG = 0.02f;
-        float clearB = 0.04f;
-        if (viewport.fogParameters != null) {
-            clearR = viewport.fogParameters.red();
-            clearG = viewport.fogParameters.green();
-            clearB = viewport.fogParameters.blue();
+        // Submersion far-field skip: with the eye in water/lava the env fog
+        // saturates at 24-96 blocks while every LOD fragment sits far beyond
+        // it — the whole LOD field is 100% fog colour by construction. Drawing
+        // it anyway only exposes artifacts: Sodium's fog-occlusion culling
+        // de-renders near seafloor whose pixels then fall through to the LOD
+        // field ("sand turns transparent", flooded caverns). Skip the LOD draws
+        // and let the solid fog-coloured clear stand — visually identical murk,
+        // stable by construction. Guarded so tiny render distances (where LOD
+        // could outrange the fog) keep drawing. VOXY_UNDERWATER_LOD=1 forces draws.
+        boolean submersionSkip = false;
+        boolean submersionEligible = this.useEnvFog()
+                || me.cortex.voxy.client.core.util.IrisUtil.irisGbufferInjectMode();
+        if (!UNDERWATER_LOD_FORCE && submersionEligible && viewport.fogParameters != null) {
+            float envEnd = viewport.fogParameters.environmentalEnd();
+            int rdBlocks = net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance() * 16;
+            submersionSkip = envEnd < 128.0f && rdBlocks > envEnd * 2.0f;
         }
-        // DIAGNOSTIC (2026-05-25): VOXY_BRIDGE_SOLID_TEST=1 fills the bridge
-        // with a static bright-green clear and SKIPS all LOD draws below. If
-        // the green is rock-stable on screen, the IOSurface bridge + composite
-        // + sync path is sound and the flicker lives in the LOD draws/content;
-        // if the green itself flickers, the bridge/sync is the culprit.
-        if (bridgeSolidTest) {
-            clearR = 0.0f; clearG = 1.0f; clearB = 0.0f;
-            if ((this.metalFrame % 600) == 1) {
-                Logger.info("[Metal-SOLID-TEST] VOXY_BRIDGE_SOLID_TEST active: bridge=green, LOD draws skipped");
+        // Clear color for the Metal LOD bridge:
+        // - Solid opaque clear when diagnostic green test, legacy blit mode,
+        //   or underwater/lava submersion skip (plain path).
+        // - Transparent premultiplied black (0, 0, 0, 0) for the default
+        //   sky-preserving shader composite (and Iris gbuffer inject), so
+        //   untouched sky pixels discard cleanly and translucent LOD water /
+        //   Metal LOD clouds accumulate exact premultiplied alpha over MC's
+        //   real sky, sun, moon, and stars without double-blending fog color.
+        boolean opaqueClear = bridgeSolidTest
+                || (!irisGbufferInject && (IOSurfaceBridgeCompositor.USE_BLIT || submersionSkip));
+        float clearR = 0.0f;
+        float clearG = 0.0f;
+        float clearB = 0.0f;
+        float clearA = 0.0f;
+        if (opaqueClear) {
+            clearR = 0.02f;
+            clearG = 0.02f;
+            clearB = 0.04f;
+            clearA = 1.0f;
+            if (viewport.fogParameters != null) {
+                clearR = viewport.fogParameters.red();
+                clearG = viewport.fogParameters.green();
+                clearB = viewport.fogParameters.blue();
+            }
+            if (bridgeSolidTest) {
+                clearR = 0.0f; clearG = 1.0f; clearB = 0.0f;
+                if ((this.metalFrame % 600) == 1) {
+                    Logger.info("[Metal-SOLID-TEST] VOXY_BRIDGE_SOLID_TEST active: bridge=green, LOD draws skipped");
+                }
             }
         }
-        float clearA = (bridgeSolidTest || (IOSurfaceBridgeCompositor.USE_BLIT && !irisGbufferInject)) ? 1.0f : 0.0f;
         if (vxOpaqueMat) {
             this.metalVxOpaque0 = ensurePlaneBridge(this.metalVxOpaque0, mrb, fbw, fbh);
             this.metalVxOpaque1 = ensurePlaneBridge(this.metalVxOpaque1, mrb, fbw, fbh);
@@ -938,34 +966,6 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             passBuilder.clearColor(writeBridge.asGpuTexture(), clearR, clearG, clearB, clearA);
         }
         var pass = passBuilder.clearDepth(this.metalDepthTex, 1.0f).build();
-        // Submersion far-field skip: with the eye in water/lava the env fog
-        // saturates at 24-96 blocks while every LOD fragment sits far beyond
-        // it — the whole LOD field is 100% fog colour by construction. Drawing
-        // it anyway only exposes artifacts: Sodium's fog-occlusion culling
-        // de-renders near seafloor whose pixels then fall through the opaque
-        // blit to the LOD field ("sand turns transparent", flooded caverns),
-        // and any residual draw nondeterminism strobes. Skip the LOD draws and
-        // let the fog-coloured clear stand — visually identical murk, stable
-        // by construction. Guarded so tiny render distances (where LOD could
-        // outrange the fog) keep drawing. VOXY_UNDERWATER_LOD=1 forces draws.
-        boolean submersionSkip = false;
-        // useEnvFog() gate: with Voxy fog disabled there is no murk to hide
-        // behind — the skip only applies when the far field is provably
-        // fog-saturated. (Previously fog-off avoided the skip only by the
-        // accident of MixinFogRenderer inflating envEnd to 999999999.)
-        // Round 23: inject mode forces useEnvFog() false, which made this
-        // skip DEAD CODE under packs — the underwater far-field protection
-        // (added specifically against "sand turns transparent / flooded
-        // caverns") never engaged while swimming with a pack active. In
-        // inject mode the pack's own underwater fog saturates the far field
-        // (BSL composites it by depth), so the skip's premise holds there.
-        boolean submersionEligible = this.useEnvFog()
-                || me.cortex.voxy.client.core.util.IrisUtil.irisGbufferInjectMode();
-        if (!UNDERWATER_LOD_FORCE && submersionEligible && viewport.fogParameters != null) {
-            float envEnd = viewport.fogParameters.environmentalEnd();
-            int rdBlocks = net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance() * 16;
-            submersionSkip = envEnd < 128.0f && rdBlocks > envEnd * 2.0f;
-        }
         // H17: multisampled LOD pass (MetalLodMsaa, VOXY_LOD_MSAA=1 is the kill switch). Only on the
         // plain path: the Iris export reads metalDepthTex after the pass and the vx opaque material
         // draws into three planes, so both keep one sample. begin() returns null when MSAA is off
@@ -1006,11 +1006,10 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             }
             // LOD cloud layer: vanilla's clouds continued over the LOD terrain, after
             // the LOD draws so their depth hides clouds behind LOD mountains. Only on
-            // the plain blit composite: with a pack the bridge is pack input (the pack
-            // draws its own clouds). VOXY_LOD_CLOUDS=0 is the kill switch (LodClouds).
+            // the plain composite path (shader or blit): with a pack the bridge is pack
+            // input (the pack draws its own clouds). VOXY_LOD_CLOUDS=0 is the kill switch.
             if (me.cortex.voxy.client.core.rendering.clouds.LodClouds.ENABLED
-                    && !bridgeSolidTest && !submersionSkip && !irisGbufferInject && !vxOpaqueMat
-                    && IOSurfaceBridgeCompositor.USE_BLIT) {
+                    && !bridgeSolidTest && !submersionSkip && !irisGbufferInject && !vxOpaqueMat) {
                 if (this.lodCloudLayer == null) {
                     this.lodCloudLayer = new me.cortex.voxy.client.core.rendering.clouds.LodCloudLayer();
                 }
