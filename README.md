@@ -1,15 +1,55 @@
-# Voxy — Apple M-Series Support
+# Voxy — Apple Silicon High-Performance Metal 3.0 Fork
 
-> **Status: BETA** — playable on Apple Silicon, under active development.
-> **Unofficial port**, not supported by the Voxy developers: report problems
+> **High-performance fork** of [`srjefers/voxy-mseries-support`](https://github.com/srjefers/voxy-mseries-support) (`dev` @ `c9707bd`), which ports [Voxy](https://github.com/MCRcortex/voxy) to Apple M-series GPUs.
+> **Unofficial port**, not supported by the upstream Voxy developers: report problems
 > here, not upstream.
 >
 > **No download: you build the jar yourself. It is easier than it sounds,
 > and safer.** The Voxy team is fine with this source on GitHub but asked
-> that jar builds not be shared. [Build the jar](#build-the-jar) of the first
-> beta, **0.2.8-beta-metal.1** (Minecraft 1.21.11), by pasting one
-> block of text into Terminal, or let an
+> that jar builds not be shared. [Build the jar](#build-the-jar) for
+> Minecraft **1.21.11** by pasting one block of text into Terminal, or let an
 > [AI assistant do it with you](#build-the-jar-with-an-ai-assistant).
+
+## How Much Faster Is This Fork?
+
+Upstream `srjefers/voxy-mseries-support@c9707bd` ran Metal synchronously (**3 × `waitUntilCompleted` stalls per frame**), left HiZ occlusion culling unbuilt on Metal, copied **8.3–24.9 MB/frame** of depth attachments through staging buffers, and submitted draws from the CPU every frame.
+
+This fork overhauls the Metal backend with **GPU-driven Metal 3.0 Indirect Command Buffers (ICBs)**, **0 mid-frame sync stalls** (async double-buffered IOSurface bridge + async HOT readback with `MTLSharedEvent` fence tracking), **zero-blit compute temporal HiZ occlusion culling**, a **zero-blit `R32F` chunk-bound mask**, early-reject `quads.frag`, **zero-blit Iris depth export/restore**, and **Apple Silicon SIMD-group prefix sums** — while keeping the Windows/Linux OpenGL backend **100% untouched**.
+
+### Measured on Apple M6 (12-core GPU, 32 GB, `1920×1080`)
+
+#### Live Minecraft 1.21.11 Gameplay (Sodium RD=9, Plain / No Shaders)
+
+| Scenario | Upstream `c9707bd` | This Fork (`n = 448` windows, ~150k frames) | Speedup |
+|---|---:|---:|---|
+| **Overall active gameplay** | `44.5–54.5 FPS` median (`63.5–72.5` peak) | **`73.2 FPS` median** (`94.5` p90, **`98.9` peak**) | **+34% to +64% median FPS** |
+| **Matched `2,500–6,000` draw views** | `47.3–54.5 FPS` median | **`72.7 FPS` median** (peak **`97.7 FPS`**) | **+33% to +54% FPS** |
+| **Heavy `>6,000` draw views** | `41.7 FPS` median (`18.3` worst) | **`64.5 FPS` median** (peak **`75.7 FPS`**) | **+55% median FPS** |
+
+#### Controlled Interleaved GPU/CPU Benchmarks (`./gradlew benchMetalFork`)
+
+| Subsystem (`1920×1080`) | Upstream `c9707bd` | This Fork | Improvement |
+|---|---:|---:|---|
+| **Draw submission CPU — 3,500 draws** *(incl. WAIT #2)* | `0.255 ms` (`0.148 ms` draw) | **`0.017 ms`** (0 waits) | **14.8× faster CPU** (**8.6×** draw-only) |
+| **Draw submission CPU — 20,000 draws** *(incl. WAIT #2)* | `0.936 ms` (`0.787 ms` draw) | **`0.035 ms`** (0 waits) | **27.0× faster CPU** (**22.7×** draw-only) |
+| **Mid-frame `waitUntilCompleted` stalls** | `3 / frame` | **`0 / frame`** plain (`1` Iris) | **−100% mid-frame stalls** (plain) |
+| **Frame pipelining** *(compute + 3.5k draws + HiZ + 5 ms GL)* | `6.65 ms` (`150.3 FPS`) | **`5.02 ms`** (`199.3 FPS`) | **1.33× faster** (full Metal↔GL overlap) |
+| **Chunk-bound mask generation** | `0.145 ms` (`8.3 MB` blit) | **`0.071 ms`** (`0 MB` blit) | **2.05× faster GPU**, **−8.3 MB/frame** |
+| **Real `quads.frag` shading** *(6× overdraw, 50% Sodium-occluded)* | `1.579 ms` (`1.525 ms` @ 1×) | **`1.002 ms`** LOD 1+ / **`1.316 ms`** LOD 0 | **1.58× faster** LOD 1+ / **1.20×** LOD 0 |
+| **Iris depth restore + export** *(shader packs)* | `0.135 ms` (`16.6 MB` blits) | **`0.059 ms`** (`0 MB` blit) | **2.27× faster GPU**, **−16.6 MB/frame** |
+| **HiZ occlusion pyramid (10-mip `R32F`)** | *Disabled on Metal (0% culling)*; render-pass `0.049 ms` CPU + `8.3 MB` blit | **`0.003 ms`** CPU / `0.192 ms` GPU (`0 MB` blit) | **14.4× faster CPU**, **−8.3 MB/frame**, **real HiZ culling ON** |
+| **MDIC prefix sum compute** | `0.0011 ms` (`simple.comp`) | **`0.0007 ms`** (`inital3.comp`) | **1.53× faster GPU** |
+| **Per-frame depth copy bandwidth** | `8.3 MB` (plain) / `24.9 MB` (Iris) | **`0 MB / frame`** | **−100% depth blits** |
+
+Full methodology, live telemetry breakdown, trade-off notes, and every `VOXY_*` kill switch are documented in **[`docs/METAL-BENCHMARKS.md`](docs/METAL-BENCHMARKS.md)** (and reproducible on any Apple Silicon Mac via `./gradlew benchMetalFork --console=plain`).
+
+### Additional Quality-of-Life & Stability Fixes
+- **Cutout vegetation fix on Apple M6 / Metal 3.0:** Restored `gl_HelperInvocation` early-exit breaks in `quads.frag` to prevent Metal `discard_fragment()` miscompilation from drawing black boxes behind distant grass/plants.
+- **Shader hot-reload crash fix:** `LightMapHelper` validates Metal texture handles via `MetalHandleMap.hasId()` instead of crashing with `Unknown Metal handle ID`.
+- **Expanded config sliders:** Voxy's render distance slider now goes down to **32 chunks** (`section_render_distance >= 1`), and `Pixels² of subdivision size` goes up to **512** without resetting to `64`/`63`.
+- **Smoother streaming:** Lowered bakery warmup burst cap (`8 ms → 2 ms`) and defaulted `VOXY_LOD_MSAA=1` (`VOXY_LOD_MSAA=4` restores 4× MSAA) and `VOXY_VX_LOD_LONG_SHADOWS=0` (`1` restores).
+
+---
 
 A fork of [Voxy](https://github.com/MCRcortex/voxy) (the LOD rendering mod for
 Minecraft) ported to run on **Apple M-series GPUs**. Upstream Voxy requires
@@ -75,7 +115,7 @@ It is also the safer way to get a mod:
 3. Copy this whole block, paste it into Terminal and press Return:
 
    ```bash
-   git clone -c advice.detachedHead=false --branch v0.2.8-beta-metal.1 https://github.com/srjefers/voxy-mseries-support.git ~/voxy-mseries-support &&
+   git clone https://github.com/RobOHt/voxy-mseries-support.git ~/voxy-mseries-support &&
    cd ~/voxy-mseries-support &&
    export JAVA_HOME="$HOME/Library/Application Support/minecraft/runtime/java-runtime-delta/mac-os-arm64/java-runtime-delta/jre.bundle/Contents/Home" &&
    ./gradlew build &&
@@ -124,15 +164,14 @@ Help me build the Minecraft mod "Voxy (unofficial Apple Silicon port)" on my Mac
 I am not a programmer: explain each step simply, and tell me what every command
 does before you run it.
 
-1. Use only https://github.com/srjefers/voxy-mseries-support at the tag
-   v0.2.8-beta-metal.1. Do not download a Voxy jar from anywhere else, do not
-   change any code and do not use sudo.
+1. Use only https://github.com/RobOHt/voxy-mseries-support (default `dev` branch).
+   Do not download a Voxy jar from anywhere else, do not change any code and do not use sudo.
 2. Check that Git works (macOS may offer to install the command line developer
    tools) and find a Java 21. The official Minecraft launcher keeps one in
    "$HOME/Library/Application Support/minecraft/runtime/java-runtime-delta/mac-os-arm64/java-runtime-delta/jre.bundle/Contents/Home".
    If it is not there, help me install a JDK 21.
-3. Run these commands. A "buildMetalNative: FAILED" warning is expected:
-   git clone --branch v0.2.8-beta-metal.1 https://github.com/srjefers/voxy-mseries-support.git ~/voxy-mseries-support
+3. Run these commands. A "buildMetalNative: FAILED" warning is expected if Xcode/CMake are not installed (the prebuilt arm64 dylib is bundled):
+   git clone https://github.com/RobOHt/voxy-mseries-support.git ~/voxy-mseries-support
    cd ~/voxy-mseries-support
    export JAVA_HOME="<the Java 21 folder>"
    ./gradlew build
@@ -240,15 +279,16 @@ snowy slopes (white tops against dark dirt sides) and can be tiring to look
 at. This is a Minecraft limitation, not a Voxy bug: the lines that remain
 are on the terrain Minecraft draws itself.
 
-Voxy draws its LOD terrain with 4× multisample antialiasing (MSAA) on the
-Metal path, so far slopes drawn by Voxy crawl much less. With a render distance
+Voxy optionally draws its LOD terrain with 4× multisample antialiasing (MSAA) on the
+Metal path so far slopes drawn by Voxy crawl much less. With a render distance
 of 16 chunks, Minecraft's own terrain ends at 256 blocks, where blocks are
 still several pixels wide, and Voxy draws the rest. Voxy's closest level is
 an exact copy of the blocks (without entities or animations), so you lose
 little detail, and you gain frame rate.
 At 32 chunks, the 250–512 block band is Minecraft's and keeps crawling.
 
-- `VOXY_LOD_MSAA=1` turns Voxy's MSAA off (to compare, or if you suspect it).
+- This performance fork defaults MSAA to `1×` for maximum frame rate; set
+  `VOXY_LOD_MSAA=4` to turn 4× memoryless MSAA back on.
 - With an Iris shader pack, Voxy's MSAA is not used; packs with their own
   antialiasing (TAA), such as BSL or Complementary, smooth the whole image.
 
@@ -362,9 +402,11 @@ look alarming but are not errors.
   no X-ray, stable visuals while swimming)
 - Correct LOD↔terrain boundary (chunk-bound depth masking)
 - Screenshots and render-distance changes
-- Frame rates measured on an M4 Max are in
-  [System requirements](#system-requirements) (synchronous GPU model — more
-  headroom planned)
+- **GPU-driven Metal 3.0 ICB + async double-buffered pipelining** (`0` mid-frame
+  stalls in plain mode, `1` in Iris mode), zero-blit compute temporal HiZ
+  occlusion culling, zero-blit `R32F` chunk-bound mask, and zero-blit Iris
+  depth export/restore (see [How Much Faster Is This Fork?](#how-much-faster-is-this-fork)
+  and [`docs/METAL-BENCHMARKS.md`](docs/METAL-BENCHMARKS.md))
 
 ## Known issues / not yet done
 
@@ -394,8 +436,10 @@ game; issues that come with other mods are listed under *With other mods*.
 - **Sky at the horizon** is the fog color rather than MC's real sky, and
   white clouds can be hard to see against it at day (MC 1.21.11 renders the
   sky in a way the compositor cannot yet preserve).
-- **Performance phase 2** pending: the Metal frame currently uses 3
-  synchronous GPU waits; collapsing them is the main planned frame-rate gain.
+- **Performance phase 2 (implemented in this fork):** all 3 synchronous
+  mid-frame GPU waits have been eliminated in plain mode (`3 → 0` waits; `3 → 1`
+  in Iris mode) via async HOT readback, GPU-driven Metal 3.0 ICB, and the async
+  double-buffered IOSurface bridge. See [`docs/METAL-BENCHMARKS.md`](docs/METAL-BENCHMARKS.md).
 - **Iris shader packs now drive LOD terrain on Metal** through Voxy's native
   pack contract (packs shipping `voxy.json`, e.g. BSL): LOD depth goes to the
   pack's dedicated `vxDepthTex` side-channel and the pack's own `#ifdef VOXY`
@@ -450,6 +494,8 @@ and name the mods and versions.
 
 ## Documentation
 
+- [`docs/METAL-BENCHMARKS.md`](docs/METAL-BENCHMARKS.md) — Apple M6 hardware A/B
+  benchmarks, live FPS comparisons, architecture overview, and `VOXY_*` kill switches.
 - [`docs/METAL-MIGRATION.md`](docs/METAL-MIGRATION.md) — architecture, the
   root-cause/fix table, the full environment-variable reference, backlog.
 - [`docs/MIGRATION-HISTORY.md`](docs/MIGRATION-HISTORY.md) — the complete
@@ -479,7 +525,13 @@ and [rhysdh540](https://github.com/rhysdh540)
 All Rights Reserved. The upstream developers know about this fork and had no
 objection to its builds; they will be taken down if they ask.
 
-**Contributors to this fork.** Thank you to the people who sent pull requests:
+**Apple Silicon port base.** The entire Metal backend, IOSurface bridge,
+Metal model bakery, Iris `vx` contract integration, and test infrastructure
+that this performance fork builds on are the work of
+[srjefers](https://github.com/srjefers) and the contributors to
+[`srjefers/voxy-mseries-support`](https://github.com/srjefers/voxy-mseries-support).
+
+**Contributors to the Apple Silicon port.** Thank you to the people who sent pull requests:
 
 - [justAnArthur](https://github.com/justAnArthur): fixes for LODs, packaging
   and addon linking in launcher installs (#25), Metal culling and draw batching with Create/Flywheel
