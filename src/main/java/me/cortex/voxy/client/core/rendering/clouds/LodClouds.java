@@ -55,6 +55,13 @@ import net.minecraft.world.phys.Vec3;
 public final class LodClouds {
     /** Kill switch: {@code VOXY_LOD_CLOUDS=0} leaves the vanilla clouds exactly as they were. */
     public static final boolean ENABLED = !"0".equals(System.getenv("VOXY_LOD_CLOUDS"));
+    /**
+     * Clamp the vanilla GL cloud mesh down to Sodium's loaded terrain radius when Metal
+     * {@link LodCloudLayer} is active, so vanilla GL clouds (which lack LOD depth) do not
+     * draw on top of Voxy LOD terrain and so LOD clouds work down to 32-chunk Voxy RD.
+     * Set {@code VOXY_LOD_CLOUDS_CLAMP_MESH=0} to restore the upstream max(option, cover) behaviour.
+     */
+    public static final boolean CLAMP_MESH = !"0".equals(System.getenv("VOXY_LOD_CLOUDS_CLAMP_MESH"));
     /** {@code VOXY_LOD_CLOUDS_DEBUG=1}: the layer draws its clouds magenta. */
     public static final boolean DEBUG_TINT = "1".equals(System.getenv("VOXY_LOD_CLOUDS_DEBUG"));
 
@@ -268,7 +275,11 @@ public final class LodClouds {
         double camY = mc.gameRenderer.getMainCamera().position().y;
         if (mode(status, lastHeight, camY) == MODE_NONE) return "camera inside the cloud layer";
         int meshChunks = meshChunksFor(optionChunks, mc.options.getEffectiveRenderDistance());
-        if (lodRadiusBlocks() <= meshChunks * 16.0f + 256.0f) return "LOD distance does not reach past the vanilla clouds";
+        if (CLAMP_MESH && optionChunks <= meshChunks) {
+            return "vanilla clouds stay within render distance";
+        }
+        float minExtraBlocks = CLAMP_MESH ? 64.0f : 256.0f;
+        if (lodRadiusBlocks() <= meshChunks * 16.0f + minExtraBlocks) return "LOD distance does not reach past the vanilla clouds";
         frameMeshChunks = meshChunks;
         return null;
     }
@@ -285,10 +296,19 @@ public final class LodClouds {
      * The vanilla terrain is drawn over the LOD frame, so a cloud in front of vanilla
      * terrain must come from the vanilla mesh. Vanilla terrain reaches the render
      * distance in a square: its farthest corner is RD * sqrt(2) away horizontally.
+     *
+     * <p>With {@link #CLAMP_MESH} enabled (default), the vanilla GL mesh is clamped to
+     * just that Sodium coverage radius (never extended to 128 chunks across depthless
+     * LOD terrain) so Voxy's Metal depth-tested {@link LodCloudLayer} handles everything
+     * beyond Sodium — even when Voxy's render distance is set as low as 32 chunks.
      */
     static int meshChunksFor(int optionChunks, int renderDistanceChunks) {
-        double coverBlocks = renderDistanceChunks * 16.0 * Math.sqrt(2.0) + 48.0;
+        double padBlocks = CLAMP_MESH ? 16.0 : 48.0;
+        double coverBlocks = renderDistanceChunks * 16.0 * Math.sqrt(2.0) + padBlocks;
         int coverChunks = (int) Math.ceil(coverBlocks / 16.0);
+        if (CLAMP_MESH) {
+            return Math.min(coverChunks, MAX_MESH_CHUNKS);
+        }
         return Math.min(Math.max(optionChunks, coverChunks), MAX_MESH_CHUNKS);
     }
 
