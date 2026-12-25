@@ -628,6 +628,7 @@ tasks.register('testMetalMsaa', JavaExec) {
     workingDir = rootProject.projectDir
     standardOutput = System.out
     errorOutput = System.err
+    environment 'VOXY_LOD_MSAA', System.getenv('VOXY_LOD_MSAA') ?: '4'
 }
 
 // M7 verification: compile a tiny SSBO-writing compute shader, dispatch
@@ -751,6 +752,8 @@ tasks.register('testNearFirst', JavaExec) {
 }
 
 [testTerrainCommands: 'interop.TerrainCommandRegressionTest',
+ testMetalPerf: 'interop.MetalPerfOptimizationTest',
+ benchMetalFork: 'interop.MetalForkBenchmark',
  testAsyncLoading: 'rendering.hierachical.AsyncRegressionTest',
  testMipConcurrency: 'model.MipConcurrencyRegressionTest',
  testModelAtlas: 'model.ModelAtlasRegression'].each { name, entry ->
