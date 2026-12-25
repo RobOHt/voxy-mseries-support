@@ -57,12 +57,23 @@ Java_me_cortex_voxy_client_core_metal_MetalNative_mtlDeviceNewIndirectCommandBuf
         desc.commandTypes = (MTLIndirectCommandType)commandTypes;
         desc.inheritPipelineState = (options & 0x1) != 0;
         desc.inheritBuffers       = (options & 0x2) != 0;
-        desc.maxVertexBufferBindCount   = 31;
-        desc.maxFragmentBufferBindCount = 31;
-
+        if (desc.inheritBuffers) {
+            // Inherited buffers are bound on the parent render encoder; leaving
+            // max*BufferBindCount=0 avoids allocating 62 unused buffer slots per command.
+            desc.maxVertexBufferBindCount   = 0;
+            desc.maxFragmentBufferBindCount = 0;
+        } else {
+            desc.maxVertexBufferBindCount   = 31;
+            desc.maxFragmentBufferBindCount = 31;
+        }
+        // Bit 0x4 selects GPU-private storage (faster for GPU compute-encoded ICBs;
+        // CPU-populated ICBs leave bit 0x4 unset for Shared storage).
+        MTLResourceOptions resOpts = (options & 0x4) != 0
+                ? MTLResourceStorageModePrivate
+                : MTLResourceStorageModeShared;
         id<MTLIndirectCommandBuffer> icb = [device newIndirectCommandBufferWithDescriptor:desc
                                                                           maxCommandCount:(NSUInteger)maxCommandCount
-                                                                                  options:0];
+                                                                                  options:resOpts];
         if (icb == nil) return 0;
         return voxy_handle_from(icb);
     }
@@ -226,5 +237,67 @@ Java_me_cortex_voxy_client_core_metal_MetalNative_mtlRenderPipelineDescriptorSet
         if (descHandle == 0) return;
         MTLRenderPipelineDescriptor *desc = voxy_handle_cast<MTLRenderPipelineDescriptor *>(descHandle);
         desc.rasterSampleCount = (NSUInteger)sampleCount;
+    }
+}
+
+// ---------- Metal 3.0 GPU Resource IDs & Compute useResource (GPU-driven ICB) ----------
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlTextureGetGpuResourceId(
+        JNIEnv *, jclass, jlong texHandle) {
+    @autoreleasepool {
+        if (texHandle == 0) return 0;
+        if (@available(macOS 13.0, *)) {
+            id<MTLTexture> tex = voxy_handle_cast<id<MTLTexture>>(texHandle);
+            return (jlong)tex.gpuResourceID._impl;
+        }
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlSamplerGetGpuResourceId(
+        JNIEnv *, jclass, jlong samplerHandle) {
+    @autoreleasepool {
+        if (samplerHandle == 0) return 0;
+        if (@available(macOS 13.0, *)) {
+            id<MTLSamplerState> samp = voxy_handle_cast<id<MTLSamplerState>>(samplerHandle);
+            return (jlong)samp.gpuResourceID._impl;
+        }
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlIndirectCommandBufferGetGpuResourceId(
+        JNIEnv *, jclass, jlong icbHandle) {
+    @autoreleasepool {
+        if (icbHandle == 0) return 0;
+        if (@available(macOS 13.0, *)) {
+            id<MTLIndirectCommandBuffer> icb = voxy_handle_cast<id<MTLIndirectCommandBuffer>>(icbHandle);
+            return (jlong)icb.gpuResourceID._impl;
+        }
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlBufferGetGpuAddress(
+        JNIEnv *, jclass, jlong bufHandle) {
+    @autoreleasepool {
+        if (bufHandle == 0) return 0;
+        id<MTLBuffer> buf = voxy_handle_cast<id<MTLBuffer>>(bufHandle);
+        return (jlong)buf.gpuAddress;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlComputeEncoderUseResource(
+        JNIEnv *, jclass, jlong encoderHandle, jlong resourceHandle, jint usage) {
+    @autoreleasepool {
+        if (encoderHandle == 0 || resourceHandle == 0) return;
+        id<MTLComputeCommandEncoder> encoder = voxy_handle_cast<id<MTLComputeCommandEncoder>>(encoderHandle);
+        id<MTLResource> resource = voxy_handle_cast<id<MTLResource>>(resourceHandle);
+        [encoder useResource:resource usage:(MTLResourceUsage)usage];
     }
 }

@@ -73,6 +73,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private final Shader translucentTerrainShader;
     private final me.cortex.voxy.client.core.gpu.IGpuPipeline terrainPipeline;
     private final me.cortex.voxy.client.core.gpu.IGpuPipeline translucentTerrainPipeline;
+    /** GPU-driven Metal 3.0 ICB driver (non-null when VOXY_METAL_ICB is active on Metal). */
+    private final me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver metalIcbDriver;
     /** H23: the translucent pipeline was built with VOXY_TRANS_STAIR_CUT (binds the staircase map at 10). */
     private boolean stairCutCompiled;
     private final int terrainProgram;
@@ -150,11 +152,18 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     private final me.cortex.voxy.client.core.gpu.IGpuPipeline prefixSumPipeline = this.backend.createComputePipeline(
             new me.cortex.voxy.client.core.gpu.ComputePipelineDesc(
-                    ShaderLoader.parse(Capabilities.INSTANCE.subgroup ? "voxy:util/prefixsum/inital3.comp" : "voxy:util/prefixsum/simple.comp"),
+                    ShaderLoader.parse(useSubgroupPrefixSum() ? "voxy:util/prefixsum/inital3.comp" : "voxy:util/prefixsum/simple.comp"),
                     java.util.Map.of("IO_BUFFER", "0"),
                     null, null,
                     256, 1, 1, // matches WORK_SIZE 256 declared in both prefixsum variants
                     "MDICSectionRenderer.prefixSum"));
+
+    private boolean useSubgroupPrefixSum() {
+        if (this.backend.getType() == BackendType.METAL) {
+            return !"0".equals(System.getenv("VOXY_METAL_SUBGROUP_PREFIX"));
+        }
+        return Capabilities.INSTANCE.subgroup;
+    }
     // M12 chunk 1: prefixSum prepass is dispatched via ComputeEncoder, so it
     // does not need a cached glProgram id (the encoder pulls it from the
     // GlComputePipeline directly on GL; Metal uses the MTLComputePipelineState).
@@ -363,6 +372,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     builder.define("TRANSLUCENT"), translucentFrag, frag);
             this.terrainPipeline = null;
             this.translucentTerrainPipeline = null;
+            this.metalIcbDriver = null;
             this.terrainProgram = 0;
             this.translucentTerrainProgram = 0;
         } else {
@@ -418,14 +428,11 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                 if (noDepthBound) {
                     opaqueDefines.put("VOXY_NO_DEPTH_BOUND", "");
                     translucentDefines.put("VOXY_NO_DEPTH_BOUND", "");
-                } else {
-                    // Round 20: the bound test reads the mask from a plain
-                    // buffer (binding 6), not from the depthTex sampler —
-                    // depth-format textures sampled via texture2d<float>
-                    // silently read zeros on Metal, which left the mask
-                    // INERT since M13 chunk 3 (exposed by the Iris gbuffer
-                    // inject writing real depth: LODs stomped pack terrain).
-                    // ChunkBoundRenderer.exportBoundMaskMetal feeds it.
+                } else if (!me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.METAL_BOUND_R32F) {
+                    // Legacy fallback (VOXY_METAL_BOUND_SSBO=1): reads bound mask
+                    // from an 8 MB linear SSBO blitted from Depth32Float. Default now
+                    // uses ChunkBoundRenderer's zero-blit R32F Private texture via
+                    // texelFetch(depthTex, ...) for 2D texture-cache locality.
                     opaqueDefines.put("VOXY_METAL_BOUND_SSBO", "");
                     translucentDefines.put("VOXY_METAL_BOUND_SSBO", "");
                 }
@@ -995,22 +1002,48 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             int[] onePlane = new int[]{GL_RGBA8};
             int[] opaqueFormats = vxOpaqueMat ? threePlane : onePlane;
             int[] translucentFormats = vxMaterial ? threePlane : onePlane;
-            this.terrainPipeline = this.backend.createGraphicsPipeline(
-                    new me.cortex.voxy.client.core.gpu.GraphicsPipelineDesc(
-                            vertex, vxOpaqueFrag, opaqueDefines,
-                            null, null, null, null,
-                            opaqueFormats,
-                            me.cortex.voxy.client.core.gpu.VertexLayout.EMPTY,
-                            opaqueState,
-                            "MDIC.terrain"));
-            this.translucentTerrainPipeline = this.backend.createGraphicsPipeline(
-                    new me.cortex.voxy.client.core.gpu.GraphicsPipelineDesc(
-                            vertex, vxTransFrag, translucentDefines,
-                            null, null, null, null,
-                            translucentFormats,
-                            me.cortex.voxy.client.core.gpu.VertexLayout.EMPTY,
-                            translucentState,
-                            "MDIC.translucentTerrain"));
+            var opaqueDesc = new me.cortex.voxy.client.core.gpu.GraphicsPipelineDesc(
+                    vertex, vxOpaqueFrag, opaqueDefines,
+                    null, null, null, null,
+                    opaqueFormats,
+                    me.cortex.voxy.client.core.gpu.VertexLayout.EMPTY,
+                    opaqueState,
+                    "MDIC.terrain");
+            var transDesc = new me.cortex.voxy.client.core.gpu.GraphicsPipelineDesc(
+                    vertex, vxTransFrag, translucentDefines,
+                    null, null, null, null,
+                    translucentFormats,
+                    me.cortex.voxy.client.core.gpu.VertexLayout.EMPTY,
+                    translucentState,
+                    "MDIC.translucentTerrain");
+
+            me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver icb = null;
+            me.cortex.voxy.client.core.gpu.IGpuPipeline opPipe = null;
+            me.cortex.voxy.client.core.gpu.IGpuPipeline trPipe = null;
+            if (this.backend instanceof me.cortex.voxy.client.core.metal.MetalRenderBackend mrb
+                    && me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.ENABLED) {
+                icb = me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.tryCreate(mrb);
+                if (icb != null) {
+                    opPipe = me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.tryCreateIcbPipeline(mrb, opaqueDesc);
+                    trPipe = opPipe != null
+                            ? me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.tryCreateIcbPipeline(mrb, transDesc)
+                            : null;
+                    if (opPipe == null || trPipe == null) {
+                        if (opPipe != null) opPipe.close();
+                        if (trPipe != null) trPipe.close();
+                        icb.close();
+                        icb = null;
+                        opPipe = null;
+                        trPipe = null;
+                        Logger.warn("[Metal-ICB] Falling back to native direct-draw batching");
+                    } else {
+                        Logger.info("[Metal-ICB] GPU-driven ICB ACTIVE (WAIT #2 eliminated, 1 executeCommandsInBuffer/slice; VOXY_METAL_ICB=0 reverts)");
+                    }
+                }
+            }
+            this.metalIcbDriver = icb;
+            this.terrainPipeline = opPipe != null ? opPipe : this.backend.createGraphicsPipeline(opaqueDesc);
+            this.translucentTerrainPipeline = trPipe != null ? trPipe : this.backend.createGraphicsPipeline(transDesc);
             this.terrainProgram = mdicProgramId(this.terrainPipeline);
             this.translucentTerrainProgram = mdicProgramId(this.translucentTerrainPipeline);
         }
@@ -1268,13 +1301,17 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
      *       post-buildDrawCalls submit), so stale slots are never drawn.</li>
      * </ul>
      */
+    /** True when GPU-driven Metal 3.0 ICB is active (WAIT #2 is unnecessary). */
+    public boolean isMetalIcbActive() {
+        return this.metalIcbDriver != null;
+    }
+
     public void renderOpaqueMetal(me.cortex.voxy.client.core.gpu.RenderEncoder encoder, MDICViewport viewport) {
         if (this.geometryManager.getSectionCount() == 0) return;
-        // SceneUniform was already uploaded by buildDrawCalls this frame
-        // (runPipelineMetal always pairs them); no re-upload.
-        if (this.terrainPipeline == null) {
-            // Iris-patched path — GL-only by construction (see 1e2a1190). Should
-            // never hit on Metal because RenderPipelineFactory gates Iris pipeline.
+        if (this.terrainPipeline == null) return;
+        if (this.metalIcbDriver != null) {
+            this.renderTerrainMetalIcb(encoder, this.terrainPipeline, viewport,
+                    me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.SLICE_OPAQUE);
             return;
         }
         int maxDrawCount = Math.min((int)(this.geometryManager.getSectionCount()*4.4+128), 400_000);
@@ -1294,6 +1331,11 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     public void renderTemporalMetal(me.cortex.voxy.client.core.gpu.RenderEncoder encoder, MDICViewport viewport) {
         if (this.geometryManager.getSectionCount() == 0) return;
         if (this.terrainPipeline == null) return;
+        if (this.metalIcbDriver != null) {
+            this.renderTerrainMetalIcb(encoder, this.terrainPipeline, viewport,
+                    me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.SLICE_TEMPORAL);
+            return;
+        }
         int maxDrawCount = Math.min(this.geometryManager.getSectionCount(), 100_000);
         maxDrawCount = metalDrawCount(viewport, TEMPORAL_DRAW_COUNT_OFFSET, maxDrawCount);
         if (maxDrawCount == 0) return;
@@ -1312,15 +1354,69 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
      * blend + depth state come from the pipeline state, no per-draw GL state
      * changes needed.
      */
+    public boolean hasZeroTranslucentDrawsMetal(MDICViewport viewport) {
+        if (this.geometryManager.getSectionCount() == 0) return true;
+        // In ICB mode, drawCountCallBuffer hasn't been CPU-waited (WAIT #2 eliminated).
+        if (this.metalIcbDriver != null) return false;
+        int translucentMax = Math.min(this.geometryManager.getSectionCount(), 100_000);
+        return metalDrawCount(viewport, TRANSLUCENT_DRAW_COUNT_OFFSET, translucentMax) == 0;
+    }
+
     public void renderTranslucentMetal(me.cortex.voxy.client.core.gpu.RenderEncoder encoder, MDICViewport viewport) {
         if (this.geometryManager.getSectionCount() == 0) return;
         if (this.translucentTerrainPipeline == null) return;
+        if (this.metalIcbDriver != null) {
+            this.renderTerrainMetalIcb(encoder, this.translucentTerrainPipeline, viewport,
+                    me.cortex.voxy.client.core.metal.MetalIcbTerrainDriver.SLICE_TRANSLUCENT);
+            return;
+        }
         int translucentMax = Math.min(this.geometryManager.getSectionCount(), 100_000);
         translucentMax = metalDrawCount(viewport, TRANSLUCENT_DRAW_COUNT_OFFSET, translucentMax);
         if (translucentMax == 0) return;
         this.renderTerrainMetal(encoder, this.translucentTerrainPipeline, viewport,
                 /*indirectOffset bytes*/ (long) TRANSLUCENT_OFFSET * 5L * 4L,
                 translucentMax);
+    }
+
+    private void renderTerrainMetalIcb(me.cortex.voxy.client.core.gpu.RenderEncoder encoder,
+                                       me.cortex.voxy.client.core.gpu.IGpuPipeline pipeline,
+                                       MDICViewport viewport, int slice) {
+        long tFT = me.cortex.voxy.client.core.util.FrameTiming.ENABLED ? System.nanoTime() : 0;
+        encoder.setPipeline(pipeline);
+        encoder.setBuffer(0, this.uniform, 0);
+        encoder.setBuffer(1, this.geometryManager.getGeometryBuffer(), 0);
+        encoder.setBuffer(2, this.geometryManager.getMetadataBuffer(), 0);
+        this.modelStore.bindBuffersOnly(encoder, 3, 4);
+        encoder.setBuffer(5, viewport.positionScratchBuffer, 0);
+        if (!me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.METAL_BOUND_R32F
+                && viewport.metalBoundReadBuffer != null) {
+            encoder.setBuffer(9, viewport.metalBoundReadBuffer, 0);
+        }
+        if (this.stairCutCompiled && pipeline == this.translucentTerrainPipeline) {
+            encoder.setBuffer(10, me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.stairMapFor(viewport), 0);
+        }
+
+        var atlasTex = this.modelStore.getAtlasTexture();
+        var atlasSamp = this.modelStore.atlasSampler;
+        var lightTex = LightMapHelper.syncAndGetMetalLightmap(viewport.frameId);
+        var lightSamp = LightMapHelper.getMetalSampler();
+        var boundTex = (me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.METAL_BOUND_R32F
+                && viewport.metalBoundR32fTex != null)
+                ? viewport.metalBoundR32fTex
+                : viewport.depthBoundingBuffer.getDepthTex();
+
+        this.metalIcbDriver.executeSlice(
+                (me.cortex.voxy.client.core.metal.MetalRenderEncoder) encoder,
+                slice,
+                atlasTex, atlasSamp,
+                lightTex, lightSamp,
+                boundTex, this.boundDepthSampler,
+                me.cortex.voxy.client.core.rendering.util.SharedIndexBuffer.INSTANCE.getBuffer());
+
+        if (me.cortex.voxy.client.core.util.FrameTiming.ENABLED) {
+            me.cortex.voxy.client.core.util.FrameTiming.jniDrawLoopNs += System.nanoTime() - tFT;
+            me.cortex.voxy.client.core.util.FrameTiming.jniDrawCount += 1;
+        }
     }
 
     /**
@@ -1383,15 +1479,17 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         // temporal / translucent share this method). Harmlessly unused when
         // the VOXY_NO_DEPTH_BOUND kill switch removed the sample.
         if (this.boundDepthSampler != null) {
-            encoder.setTexture(2, viewport.depthBoundingBuffer.getDepthTex());
+            me.cortex.voxy.client.core.gpu.IGpuTexture boundTex =
+                    (me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.METAL_BOUND_R32F
+                            && viewport.metalBoundR32fTex != null)
+                            ? viewport.metalBoundR32fTex
+                            : viewport.depthBoundingBuffer.getDepthTex();
+            encoder.setTexture(2, boundTex);
             encoder.setSampler(2, this.boundDepthSampler);
         }
-        // Buffer binding 9 — the bound mask as raw floats (round 20,
-        // VOXY_METAL_BOUND_SSBO; 6 is quads3.vert's per-draw UBO slot, 7/8
-        // are cmdgen compute bindings). The texture binding above is kept
-        // for compatibility but the shader no longer samples it (depth-
-        // format textures read zeros through texture2d<float> declarations).
-        if (viewport.metalBoundReadBuffer != null) {
+        // Buffer binding 9 — legacy SSBO fallback (only used when VOXY_METAL_BOUND_SSBO=1).
+        if (!me.cortex.voxy.client.core.rendering.ChunkBoundRenderer.METAL_BOUND_R32F
+                && viewport.metalBoundReadBuffer != null) {
             encoder.setBuffer(9, viewport.metalBoundReadBuffer, 0);
         }
         // Buffer binding 10 — H23 staircase map (one bit per section Sodium draws, written by
@@ -1641,6 +1739,23 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             }
         }
 
+        // GPU-driven Metal 3.0 ICB encoding: converts drawCallBuffer + drawCountCallBuffer
+        // into an MTLIndirectCommandBuffer directly on the GPU in the same command buffer
+        // (eliminating WAIT #2 and the CPU draw loop).
+        if (this.metalIcbDriver != null
+                && this.backend instanceof me.cortex.voxy.client.core.metal.MetalRenderBackend mrb) {
+            int secCount = this.geometryManager.getSectionCount();
+            int opaqueMax = Math.min((int) (secCount * 4.4 + 128), 400_000);
+            int transMax  = Math.min(secCount, 100_000);
+            int tempMax   = Math.min(secCount, 100_000);
+            this.metalIcbDriver.encodeAllSlices(mrb,
+                    viewport.drawCallBuffer, viewport.drawCountCallBuffer,
+                    SharedIndexBuffer.INSTANCE.getBuffer(),
+                    0, opaqueMax,
+                    TRANSLUCENT_OFFSET, transMax,
+                    TEMPORAL_OFFSET, tempMax);
+        }
+
     }
 
     @Override
@@ -1687,5 +1802,6 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         this.prefixSumPipeline.close();
         this.statisticsBuffer.free();
         if (this.boundDepthSampler != null) this.boundDepthSampler.close();
+        if (this.metalIcbDriver != null) this.metalIcbDriver.close();
     }
 }

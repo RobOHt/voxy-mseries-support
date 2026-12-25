@@ -241,32 +241,13 @@ public final class IOSurfaceBridgeCompositor {
     private static void composite0(IOSurfaceBridge bridge, boolean useBlit) {
         if (disabled || bridge == null || bridge.ioSurfaceHandle() == 0) return;
 
-        // (Re)bind on first use or after the bridge re-allocated (resize).
-        if (compositeGlTex == 0 || boundIoSurface != bridge.ioSurfaceHandle()) {
-            if (!rebind(bridge)) {
-                disabled = true;
-                return;
-            }
+        // Per-IOSurface cached GL texture (supports double-buffered async bridges
+        // without deleting/recreating the GL texture every frame).
+        int tex = acquireAuxRectTex0(bridge);
+        if (tex == 0) {
+            disabled = true;
+            return;
         }
-
-        // Fix (2026-05-25, Step 1): re-specify the GL texture from the
-        // IOSurface every frame so GL picks up Metal's latest completed write.
-        // The IOSurface↔GL texture is bound once (CGLTexImageIOSurface2D in
-        // rebind); after that GL serves it from its own texture cache, which
-        // does NOT reliably observe Metal's external writes. submit()'s
-        // waitUntilCompleted already guarantees Metal finished writing the
-        // IOSurface before we get here, but without re-specifying, GL
-        // alternately sees the fresh content and a stale/previous copy
-        // frame-to-frame — that incoherence is the LOD "flicker between
-        // texture and transparent" the user sees even with a static camera
-        // and atlas (all bake/atlas/geometry counters flat). Re-calling
-        // CGLTexImageIOSurface2D invalidates GL's cache and re-points the
-        // texture at the IOSurface's current bytes. Save/restore the
-        // rectangle-texture binding because composite() runs inside Sodium's
-        // chunk render and must not leak GL state.
-        // (Lever C: routed through resync() so the once-per-frame gate and
-        // the [Metal-TIMING] resync counters cover this path too.)
-        resync(bridge, compositeGlTex);
 
         var mc = Minecraft.getInstance();
         var mainRT = mc.getMainRenderTarget();
@@ -276,26 +257,19 @@ public final class IOSurfaceBridgeCompositor {
         int prevReadFb = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
         int prevDrawFb = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
 
-        // 2026-05-14: at HEAD of Sodium's render(), DRAW_FRAMEBUFFER is
-        // typically FBO 0 (the system default), NOT MC's main RT. With
-        // MC 1.21+'s blaze3d, the level renders into MC's RenderTarget,
-        // not the system FB. So a blit-to-FBO-0 lands somewhere the user
-        // never sees (or gets overwritten by MC's final present). Resolve
-        // the GL FBO id from MC's RenderTarget.colorTexture (a GlTexture):
-        // its private `firstFboId`, widened in voxy.accesswidener.
         int mcDrawFbo = resolveMcMainFbo(mainRT);
         if (mcDrawFbo <= 0) {
-            // H7: never fall back to the bound DRAW framebuffer. Here it is
-            // FBO 0 (the window, which MC's final blit overwrites) or the FBO
-            // of whatever pass ran last, such as the 16x16 lightmap. Skip the
-            // composite; resolveMcMainFbo has warned once. Nothing was bound
-            // yet, so there is no state to restore.
             return;
         }
 
         if (useBlit) {
+            int srcFbo = getOrCreateCompositeFbo(bridge.ioSurfaceHandle(), tex);
+            if (srcFbo == 0) {
+                disabled = true;
+                return;
+            }
             glBindFramebuffer(org.lwjgl.opengl.GL30C.GL_DRAW_FRAMEBUFFER, mcDrawFbo);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, compositeFbo);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
             // Y-flip: Metal textures are top-left origin, GL framebuffers bottom-left.
             org.lwjgl.opengl.GL30C.glBlitFramebuffer(0, 0, fbw, fbh,
                               0, fbh, fbw, 0,
@@ -338,16 +312,11 @@ public final class IOSurfaceBridgeCompositor {
         glViewport(0, 0, fbw, fbh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
-        // The shader hard-discards alpha<=0.001 pixels and writes the rest
-        // straight to colour — no blending: water pixels already blended
-        // against the fog-coloured clear in the bridge, so re-blending here
-        // would double-darken them. Disabling BLEND also sidesteps Sodium's
-        // previous BLEND state polluting our writes.
         glDisable(GL_BLEND);
 
         glUseProgram(compositeProgram);
         glBindVertexArray(compositeVao);
-        glBindTexture(GL_TEXTURE_RECTANGLE, compositeGlTex);
+        glBindTexture(GL_TEXTURE_RECTANGLE, tex);
         glUniform1i(uniformBridge, 0);
         glUniform2f(uniformSize, (float) fbw, (float) fbh);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -449,6 +418,26 @@ public final class IOSurfaceBridgeCompositor {
     // on reallocation, resyncs per call like the primary bridges.
     private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap AUX_RECT_TEXES =
             new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+    private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap COMPOSITE_FBOS =
+            new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+
+    private static int getOrCreateCompositeFbo(long handle, int glTex) {
+        int fbo = COMPOSITE_FBOS.getOrDefault(handle, 0);
+        if (fbo != 0) return fbo;
+        int prevRead = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
+        fbo = glGenFramebuffers();
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, glTex, 0);
+        int status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(fbo);
+            Logger.warn("IOSurfaceBridgeCompositor: composite FBO incomplete (0x" + Integer.toHexString(status) + ")");
+            return 0;
+        }
+        COMPOSITE_FBOS.put(handle, fbo);
+        return fbo;
+    }
 
     /** Session GL-object release (2026-09-25, memory audit): default ON;
      *  VOXY_GL_SESSION_RELEASE=0 restores the leaking behaviour for A/B. */
@@ -470,6 +459,8 @@ public final class IOSurfaceBridgeCompositor {
     public static void releaseForBridge(long handle) {
         if (!GL_SESSION_RELEASE || handle == 0) return;
         try {
+            int fbo = COMPOSITE_FBOS.remove(handle);
+            if (fbo != 0) glDeleteFramebuffers(fbo);
             int tex = AUX_RECT_TEXES.remove(handle);
             if (tex != 0) glDeleteTextures(tex);
             if (handle == boundIoSurface && compositeGlTex != 0) {
@@ -500,6 +491,10 @@ public final class IOSurfaceBridgeCompositor {
     public static void releaseSession() {
         if (!GL_SESSION_RELEASE) return;
         try {
+            if (!COMPOSITE_FBOS.isEmpty()) {
+                for (int fbo : COMPOSITE_FBOS.values()) if (fbo != 0) glDeleteFramebuffers(fbo);
+                COMPOSITE_FBOS.clear();
+            }
             int leaked = AUX_RECT_TEXES.size();
             if (leaked > 0) {
                 Logger.warn("IOSurfaceBridgeCompositor: " + leaked + " aux rect texture(s) survived their bridge close — deleting at shutdown");

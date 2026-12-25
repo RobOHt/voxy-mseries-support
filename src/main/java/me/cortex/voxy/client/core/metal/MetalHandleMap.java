@@ -95,6 +95,10 @@ public final class MetalHandleMap {
         return 0;
     }
 
+    public static boolean hasId(int id) {
+        return ID_TO_HANDLE.containsKey(id);
+    }
+
     /**
      * Returns the number of currently registered handles (for debugging).
      */

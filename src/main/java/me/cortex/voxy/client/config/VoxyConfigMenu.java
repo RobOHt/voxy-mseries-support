@@ -105,7 +105,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         "voxy:render_distance",
                                         Component.translatable("voxy.config.general.renderDistance"),
                                         ()->CFG.sectionRenderDistance, v->CFG.sectionRenderDistance=v,
-                                        new Range(2, 64, 1))
+                                        new Range(1, 64, 1))
                                         .setFormatter(v->Component.literal(Integer.toString(v*32)))//Top level rd == 32 chunks
                                         .setPostChangeRunner(c->{
                                             var vrsh = (IGetVoxyRenderSystem)Minecraft.getInstance().levelRenderer;
@@ -139,18 +139,19 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
 
     private static final int SUBDIV_IN_MAX = 100;
     private static final double SUBDIV_MIN = 28;
-    private static final double SUBDIV_MAX = 256;
+    private static final double SUBDIV_MAX = 512;
     private static final double SUBDIV_CONST = Math.log(SUBDIV_MAX/SUBDIV_MIN)/Math.log(2);
 
-    //In range is 0->200
-    //Out range is 28->256
+    //In range is 0->100
+    //Out range is 28->512
     private static float ln2subDiv(int in) {
         return (float) (SUBDIV_MIN*Math.pow(2, SUBDIV_CONST*((double)in/SUBDIV_IN_MAX)));
     }
 
     //In range is ... any?
-    //Out range is 0->200
+    //Out range is 0->100
     private static int subDiv2ln(float in) {
-        return (int) (((Math.log(((double)in)/SUBDIV_MIN)/Math.log(2))/SUBDIV_CONST)*SUBDIV_IN_MAX);
+        int v = (int) Math.round(((Math.log(Math.max(SUBDIV_MIN, (double)in)/SUBDIV_MIN)/Math.log(2))/SUBDIV_CONST)*SUBDIV_IN_MAX);
+        return Math.max(0, Math.min(SUBDIV_IN_MAX, v));
     }
 }

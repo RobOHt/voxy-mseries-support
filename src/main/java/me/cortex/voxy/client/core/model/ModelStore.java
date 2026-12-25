@@ -97,6 +97,17 @@ public class ModelStore {
         glBindSampler(textureBindingIndex, this.blockSampler);
     }
 
+    public IGpuTexture getAtlasTexture() {
+        return this.textures;
+    }
+
+    /** Binds only the model & colour SSBOs (textures passed via argument buffer in ICB mode). */
+    public void bindBuffersOnly(me.cortex.voxy.client.core.gpu.RenderEncoder encoder,
+                                int modelBindingIndex, int colourBindingIndex) {
+        encoder.setBuffer(modelBindingIndex, this.modelBuffer, 0);
+        encoder.setBuffer(colourBindingIndex, this.modelColourBuffer, 0);
+    }
+
     /**
      * Encoder-aware overload — binds model + colour SSBOs and (M13 chunk 1
      * onward) the model atlas texture + cross-backend sampler. Used by

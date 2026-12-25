@@ -44,6 +44,7 @@ bool frustumCulled = false;
 float screenSize = 0.0f;
 
 UnpackedNode node22;
+vec3 nodeBasePos = vec3(0.0f);
 //Sets up screenspace with the given node id, returns true on success false on failure/should not continue
 //Accesses data that is setup in the main traversal and is just shared to here
 void setupScreenspace(in UnpackedNode node) {
@@ -68,6 +69,7 @@ void setupScreenspace(in UnpackedNode node) {
     // while the centre (positive-relative) stays solid. Use multiplication, which
     // is well-defined for negative values: `x<<lod` -> `x*(1<<lod)`, `y<<5` -> `y*32`.
     vec3 basePos = vec3(((node.pos*(1<<node.lodLevel))-camSecPos)*32)-camSubSecPos;
+    nodeBasePos = basePos;
 
     frustumCulled = outsideFrustum(frustum, basePos, float(32<<node.lodLevel));
 
@@ -137,6 +139,66 @@ bool outsideFrustum() {
 }
 
 bool isCulledByHiz() {
+#ifdef METAL_TEMPORAL_HIZ
+    // Temporal HiZ occlusion culling on Metal: reproject the node AABB into the
+    // previous frame's camera space (hizVP + hizCamDelta) so camera rotation is
+    // exact and causes zero false culls. Only cull boxes strictly inside the
+    // previous viewport with a 1-texel conservative silhouette guard.
+    if (hizValid == 0u || packedHizSize == 0u) return false;
+
+    vec3 prevBase = nodeBasePos + hizCamDelta.xyz;
+    float boxSize = float(32 << node22.lodLevel);
+    vec4 H000 = hizVP * vec4(prevBase, 1.0);
+    mat3x4 hAxis = mat3x4(hizVP) * boxSize;
+    vec4 H100 = hAxis[0] + H000;
+    vec4 H001 = hAxis[2] + H000;
+    vec4 H101 = hAxis[2] + H100;
+    vec4 H010 = hAxis[1] + H000;
+    vec4 H110 = hAxis[1] + H100;
+    vec4 H011 = hAxis[1] + H001;
+    vec4 H111 = hAxis[1] + H101;
+
+    float minW = min(min(min(H000.w, H100.w), min(H001.w, H101.w)),
+                     min(min(H010.w, H110.w), min(H011.w, H111.w)));
+    if (minW <= 0.01f) return false;
+
+    vec3 q000 = (H000.xyz / H000.w) * 0.5f + 0.5f;
+    vec3 q100 = (H100.xyz / H100.w) * 0.5f + 0.5f;
+    vec3 q001 = (H001.xyz / H001.w) * 0.5f + 0.5f;
+    vec3 q101 = (H101.xyz / H101.w) * 0.5f + 0.5f;
+    vec3 q010 = (H010.xyz / H010.w) * 0.5f + 0.5f;
+    vec3 q110 = (H110.xyz / H110.w) * 0.5f + 0.5f;
+    vec3 q011 = (H011.xyz / H011.w) * 0.5f + 0.5f;
+    vec3 q111 = (H111.xyz / H111.w) * 0.5f + 0.5f;
+
+    vec3 pMin = min(min(min(q000, q100), min(q001, q101)), min(min(q010, q110), min(q011, q111)));
+    vec3 pMax = max(max(max(q000, q100), max(q001, q101)), max(max(q010, q110), max(q011, q111)));
+
+    // Never cull boxes touching/outside the previous screen edge or full-screen boxes.
+    if (pMin.x <= 0.01f || pMax.x >= 0.99f || pMin.y <= 0.01f || pMax.y >= 0.99f) return false;
+    if (pMin.z <= 0.0f || pMax.z >= 1.0f) return false;
+
+    ivec2 ssize = ivec2(packedHizSize >> 16, packedHizSize & 0xFFFFu);
+    vec2 size = (pMax.xy - pMin.xy) * vec2(ssize);
+    float miplevel = floor(log2(max(max(size.x, size.y), 1.0f))) - 1.0f;
+    miplevel = clamp(miplevel, 0.0f, float(textureQueryLevels(hizDepthSampler) - 1));
+
+    int ml = int(miplevel);
+    ssize = max(ivec2(1), ssize >> ml);
+    // Conservative 1-texel silhouette halo prevents popping when strafing past ridges.
+    ivec2 mnbb = max(ivec2(0), ivec2(pMin.xy * vec2(ssize)) - ivec2(1));
+    ivec2 mxbb = min(ssize - ivec2(1), ivec2(pMax.xy * vec2(ssize)) + ivec2(1));
+
+    float pointSample = -1.0f;
+    for (int x = mnbb.x; x <= mxbb.x; x++) {
+        for (int y = mnbb.y; y <= mxbb.y; y++) {
+            float sp = texelFetch(hizDepthSampler, ivec2(x, y), ml).r;
+            pointSample = max(sp, pointSample);
+        }
+    }
+    if (pointSample <= 0.0f || pointSample >= 0.99999f) return false;
+    return (pointSample + 0.0003f) <= pMin.z;
+#else
     //Things start breaking down if the area is the entire scree, no idea why, just abort if we hit this case
     if ((maxBB.xy-minBB.xy)==vec2(1.0f)) return false;
 
@@ -178,6 +240,7 @@ bool isCulledByHiz() {
     // doesn't change its behaviour.
     if (pointSample <= 0.0) return false;
     return pointSample<=minBB.z;
+#endif
 }
 
 

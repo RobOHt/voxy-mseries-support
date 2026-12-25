@@ -99,8 +99,20 @@ public class LightMapHelper {
         encoder.setSampler(slot, metalSampler);
     }
 
+    /** Syncs MC's GL lightmap (throttled per tick) and returns the Metal mirror texture for ICB arg-buffer binding. */
+    public static IGpuTexture syncAndGetMetalLightmap(int frameId) {
+        ensureMetalResources();
+        syncFromMc(frameId);
+        return metalLightmap;
+    }
+
+    /** Returns the Metal lightmap sampler (call after {@link #syncAndGetMetalLightmap}). */
+    public static IGpuSampler getMetalSampler() {
+        return metalSampler;
+    }
+
     private static void ensureMetalResources() {
-        if (metalLightmap == null) {
+        if (metalLightmap == null || !me.cortex.voxy.client.core.metal.MetalHandleMap.hasId(metalLightmap.id())) {
             RenderBackend backend = RenderBackendFactory.get();
             if (backend.getType() != BackendType.METAL) {
                 throw new IllegalStateException(
@@ -110,6 +122,8 @@ public class LightMapHelper {
             tex.storeUploadable(GL_RGBA8, 1, LIGHTMAP_WIDTH, LIGHTMAP_HEIGHT);
             tex.name("Voxy.MCLightmapMirror");
             metalLightmap = tex;
+            lastSyncedVersion = -1;
+            lastSyncedFrame = -1;
         }
         if (metalSampler == null) {
             metalSampler = RenderBackendFactory.get().createSampler(SamplerDesc.builder()

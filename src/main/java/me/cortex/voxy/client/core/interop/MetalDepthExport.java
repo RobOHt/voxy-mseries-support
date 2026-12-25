@@ -44,10 +44,71 @@ public final class MetalDepthExport {
     /** GL_RGBA8 — depth crosses the bridge 24-bit-packed in the proven BGRA8 surface format. */
     private static final int GL_RGBA8 = 0x8058;
 
+    /** Zero-blit native MSL depth2d export (default ON; VOXY_DEPTH_DIRECT_TEX=0 reverts to buffer blit). */
+    public static final boolean DIRECT_TEX = !"0".equals(System.getenv("VOXY_DEPTH_DIRECT_TEX"));
+
+    private static final String MSL_VS = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            vertex VOut main0(uint vid [[vertex_id]]) {
+                float2 p = float2((vid & 1u) * 2.0f, (vid & 2u) * 1.0f);
+                VOut o;
+                o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+                return o;
+            }
+            """;
+
+    private static final String MSL_FS_DIRECT = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            fragment float4 main0(VOut in [[stage_in]], depth2d<float, access::read> srcDepth [[texture(0)]]) {
+                float d = srcDepth.read(uint2(in.pos.xy));
+                d = clamp(d, 0.0f, 1.0f - 1.0e-7f);
+                float3 enc = fract(float3(1.0f, 255.0f, 65025.0f) * d);
+                enc -= enc.yzz * float3(1.0f / 255.0f, 1.0f / 255.0f, 0.0f);
+                return float4(enc, 1.0f);
+            }
+            """;
+
     private final Map<Integer, IGpuPipeline> pipelineByWidth = new HashMap<>();
+    private IGpuPipeline directTexPipeline;
 
     public MetalDepthExport(RenderBackend backend) {
-        // Pipelines are built lazily per width in render(); nothing to set up.
+        // Pipelines are built lazily in render(); nothing to set up.
+    }
+
+    private IGpuPipeline directPipeline(RenderBackend backend) {
+        if (this.directTexPipeline == null) {
+            this.directTexPipeline = backend.createGraphicsPipeline(new GraphicsPipelineDesc(
+                    MSL_VS, MSL_FS_DIRECT, null, null,
+                    GL_RGBA8, VertexLayout.EMPTY, PipelineState.DEFAULT,
+                    "MetalDepthExport.directTex"));
+        }
+        return this.directTexPipeline;
+    }
+
+    /**
+     * Zero-blit direct-texture export: reads {@code srcDepthTex} (Depth32Float)
+     * directly via native MSL {@code depth2d<float, access::read>} and writes
+     * 24-bit RGB-packed depth into {@code target} (BGRA8 IOSurface). Eliminates
+     * the 8 MB copyTextureToBuffer blit and per-width shader compilation.
+     */
+    public void renderFromDepthTex(RenderBackend backend, IGpuTexture srcDepthTex,
+                                   IGpuTexture target, int width, int height) {
+        var pass = RenderPassDesc.builder(width, height)
+                .addColorAttachment(target, 0,
+                        RenderPassDesc.LoadAction.DONT_CARE,
+                        RenderPassDesc.StoreAction.STORE,
+                        0.0f, 0.0f, 0.0f, 0.0f)
+                .build();
+        try (RenderEncoder enc = backend.beginRenderPass(pass)) {
+            enc.setPipeline(this.directPipeline(backend));
+            enc.setTexture(0, srcDepthTex);
+            enc.setViewport(0, 0, width, height, 0, 1);
+            enc.draw(RenderEncoder.PRIMITIVE_TRIANGLE_STRIP, 0, 4, 1, 0);
+        }
     }
 
     private IGpuPipeline pipeline(RenderBackend backend, int width) {
@@ -93,5 +154,9 @@ public final class MetalDepthExport {
     public void close() {
         this.pipelineByWidth.values().forEach(IGpuPipeline::close);
         this.pipelineByWidth.clear();
+        if (this.directTexPipeline != null) {
+            this.directTexPipeline.close();
+            this.directTexPipeline = null;
+        }
     }
 }

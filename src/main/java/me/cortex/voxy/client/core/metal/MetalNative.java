@@ -277,6 +277,9 @@ public final class MetalNative {
     /** Gets the command buffer status (0=notEnqueued, 1=enqueued, 2=committed, 3=scheduled, 4=completed, 5=error). */
     public static native int mtlCommandBufferGetStatus(long cmdBuffer);
 
+    /** Returns GPU execution duration in milliseconds for a completed command buffer (0.0 if unavailable). */
+    public static native double mtlCommandBufferGetGpuDurationMs(long cmdBuffer);
+
     /**
      * Creates a blit command encoder (for copy/fill operations).
      * @return encoder handle
@@ -858,6 +861,13 @@ public final class MetalNative {
     /** Optimize an ICB after CPU-side population (Metal best-practice hint). */
     public static native void mtlBlitEncoderOptimizeIndirectCommandBuffer(
             long blitEncoder, long icb, int rangeStart, int rangeLength);
+
+    /** Metal 3.0 (macOS 13+) GPU resource IDs & compute useResource for GPU-driven ICB. */
+    public static native long mtlTextureGetGpuResourceId(long texHandle);
+    public static native long mtlSamplerGetGpuResourceId(long samplerHandle);
+    public static native long mtlIndirectCommandBufferGetGpuResourceId(long icbHandle);
+    public static native long mtlBufferGetGpuAddress(long bufHandle);
+    public static native void mtlComputeEncoderUseResource(long encoderHandle, long resourceHandle, int usage);
 
     // MTLIndirectCommandType bitmask values (raw enum values from <Metal/MTLIndirectCommandBuffer.h>).
     public static final int MTLIndirectCommandTypeDraw                              = 1 << 0;

@@ -21,6 +21,11 @@ public final class MetalComputeEncoder implements ComputeEncoder {
         this.encoderHandle = encoderHandle;
     }
 
+    /** Native MTLComputeCommandEncoder handle (for compute useResource declarations). */
+    public long handle() {
+        return this.encoderHandle;
+    }
+
     @Override
     public void setPipeline(IGpuPipeline pipeline) {
         if (!(pipeline instanceof MetalComputePipeline mp)) {

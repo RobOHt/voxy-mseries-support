@@ -49,6 +49,10 @@ public class MetalRenderBackend implements RenderBackend {
     private MetalRenderEncoder lastRenderEncoder;
     /** True while the active buffer holds encoded-but-uncommitted stream copies. */
     private boolean activeBufferHasBlits = false;
+    /** Number of committed async command buffers not yet waited via waitAsync(). */
+    private int inFlightAsyncCount = 0;
+    /** SharedEvent value encoded at the tail of the most recently committed async command buffer. */
+    private long lastAsyncSignalValue = 0;
     /**
      * Fence values whose event signal must ride the active buffer but couldn't
      * be encoded at creation time (caller pass open). Encoded in submit() so
@@ -134,12 +138,19 @@ public class MetalRenderBackend implements RenderBackend {
 
     @Override
     public IGpuFence createFence() {
+        if (this.activeCommandBuffer == 0 && this.inFlightAsyncCount > 0) {
+            // An async command buffer is executing on the GPU and already
+            // carries an end-of-buffer signal for lastAsyncSignalValue. Reuse
+            // that signal so UploadStream / DownloadStream fences NEVER signal
+            // prematurely while the GPU is still reading staging buffers!
+            return new MetalFence(this.sharedEvent, this.lastAsyncSignalValue);
+        }
+
         long targetValue = this.fenceCounter.getAndIncrement();
 
         if (this.activeCommandBuffer == 0) {
-            // Queue idle — every commit path on this queue waits for
-            // completion, so all previously requested work is done. CPU-signal
-            // directly instead of burning a command buffer on the event.
+            // Queue truly idle (no active buffer and no in-flight async buffer).
+            // CPU-signal directly instead of burning a command buffer on the event.
             MetalNative.mtlSharedEventSetSignaledValue(this.sharedEvent, targetValue);
         } else if (this.callerPassOpen()) {
             // encodeSignalEvent is illegal while an encoder is open. Only the
@@ -914,28 +925,101 @@ public class MetalRenderBackend implements RenderBackend {
 
     @Override
     public void submit() {
-        if (this.activeCommandBuffer == 0) return;
+        long cmdBuf = this.submitAsync();
+        if (cmdBuf != 0) {
+            this.waitAsync(cmdBuf);
+        } else if (this.inFlightAsyncCount > 0) {
+            // No new commands were queued, but an async command buffer is still
+            // executing on this FIFO queue (e.g. ModelAtlas.ensureCapacity or
+            // UploadStream.flushBackendFences). Wait for the queue to drain so
+            // callers that free/read GPU resources after submit() stay safe.
+            this.drainInFlightAsyncQueue();
+        }
+    }
+
+    /**
+     * Drains all previously committed async command buffers on this FIFO queue
+     * without disturbing callers' retained handles (their later waitAsync()
+     * returns immediately and releases the handle).
+     */
+    private void drainInFlightAsyncQueue() {
+        long barrier = MetalNative.mtlCommandQueueNewCommandBuffer(this.commandQueue);
+        if (barrier == 0) return;
+        MetalNative.mtlCommandBufferCommit(barrier);
+        MetalNative.mtlCommandBufferWaitUntilCompleted(barrier);
+        MetalNative.mtlRelease(barrier);
+    }
+
+    /**
+     * Commits the active command buffer WITHOUT waiting for GPU completion and
+     * returns the retained MTLCommandBuffer handle (or 0 if nothing was queued).
+     * Caller MUST eventually pass any non-zero handle to {@link #waitAsync(long)}
+     * so completion is checked and the native handle is released.
+     */
+    public long submitAsync() {
+        if (this.activeCommandBuffer == 0) return 0;
         this.endActiveBlitEncoder();
-        // Fence signals deferred from createFence (caller pass was open while
-        // copies sat parked in this buffer) — encode them now, after the copies,
-        // so signaled() implies the guarded copies executed.
         if (!this.pendingFenceSignals.isEmpty()) {
             for (long v : this.pendingFenceSignals) {
                 MetalNative.mtlCommandBufferEncodeSignalEvent(this.activeCommandBuffer, this.sharedEvent, v);
             }
             this.pendingFenceSignals.clear();
         }
+        long doneVal = this.fenceCounter.getAndIncrement();
+        MetalNative.mtlCommandBufferEncodeSignalEvent(this.activeCommandBuffer, this.sharedEvent, doneVal);
+        this.lastAsyncSignalValue = doneVal;
+        this.inFlightAsyncCount++;
         this.activeBufferHasBlits = false;
-        MetalNative.mtlCommandBufferCommit(this.activeCommandBuffer);
-        // Sync mode for M3: wait for completion so the smoke test can check status
-        // before the buffer is released. M5+ will move to async + per-frame fences.
-        MetalNative.mtlCommandBufferWaitUntilCompleted(this.activeCommandBuffer);
-        int status = MetalNative.mtlCommandBufferGetStatus(this.activeCommandBuffer);
-        MetalNative.mtlRelease(this.activeCommandBuffer);
+        long cmdBuf = this.activeCommandBuffer;
         this.activeCommandBuffer = 0;
-        if (status != MetalNative.MTLCommandBufferStatusCompleted) {
-            throw new RuntimeException("Metal command buffer ended with status=" + status
-                    + " (expected " + MetalNative.MTLCommandBufferStatusCompleted + " = Completed)");
+        MetalNative.mtlCommandBufferCommit(cmdBuf);
+        return cmdBuf;
+    }
+
+    /**
+     * Waits for an async command buffer returned by {@link #submitAsync()} to
+     * complete, checks its status, records GPU duration if FrameTiming is
+     * enabled, and releases the handle. Returns GPU duration in ms.
+     */
+    public double waitAsync(long cmdBuf) {
+        if (cmdBuf == 0) return 0.0;
+        try {
+            MetalNative.mtlCommandBufferWaitUntilCompleted(cmdBuf);
+            int status = MetalNative.mtlCommandBufferGetStatus(cmdBuf);
+            double gpuMs = 0.0;
+            if (me.cortex.voxy.client.core.util.FrameTiming.ENABLED) {
+                gpuMs = MetalNative.mtlCommandBufferGetGpuDurationMs(cmdBuf);
+                me.cortex.voxy.client.core.util.FrameTiming.metalGpuNs += (long) (gpuMs * 1_000_000.0);
+            }
+            MetalNative.mtlRelease(cmdBuf);
+            if (status != MetalNative.MTLCommandBufferStatusCompleted) {
+                throw new RuntimeException("Metal command buffer ended with status=" + status
+                        + " (expected " + MetalNative.MTLCommandBufferStatusCompleted + " = Completed)");
+            }
+            return gpuMs;
+        } finally {
+            if (this.inFlightAsyncCount > 0) this.inFlightAsyncCount--;
+        }
+    }
+
+    /** Same as {@link #waitAsync(long)}, but always queries GPU execution duration in ms. */
+    public double waitAsyncTimed(long cmdBuf) {
+        if (cmdBuf == 0) return 0.0;
+        try {
+            MetalNative.mtlCommandBufferWaitUntilCompleted(cmdBuf);
+            int status = MetalNative.mtlCommandBufferGetStatus(cmdBuf);
+            double gpuMs = MetalNative.mtlCommandBufferGetGpuDurationMs(cmdBuf);
+            if (me.cortex.voxy.client.core.util.FrameTiming.ENABLED) {
+                me.cortex.voxy.client.core.util.FrameTiming.metalGpuNs += (long) (gpuMs * 1_000_000.0);
+            }
+            MetalNative.mtlRelease(cmdBuf);
+            if (status != MetalNative.MTLCommandBufferStatusCompleted) {
+                throw new RuntimeException("Metal command buffer ended with status=" + status
+                        + " (expected " + MetalNative.MTLCommandBufferStatusCompleted + " = Completed)");
+            }
+            return gpuMs;
+        } finally {
+            if (this.inFlightAsyncCount > 0) this.inFlightAsyncCount--;
         }
     }
 

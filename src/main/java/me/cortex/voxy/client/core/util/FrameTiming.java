@@ -42,6 +42,8 @@ public final class FrameTiming {
     public static long resyncSkipped;
     /** Wall time inside the issued re-specifications (incl. the 2 glGetInteger + rebinds around each). */
     public static long resyncNs;
+    /** Total Metal GPU execution time across submitted command buffers (from MTLCommandBuffer GPUStartTime/GPUEndTime). */
+    public static long metalGpuNs;
 
     private FrameTiming() {}
 
@@ -56,5 +58,6 @@ public final class FrameTiming {
         resyncCount = 0;
         resyncSkipped = 0;
         resyncNs = 0;
+        metalGpuNs = 0;
     }
 }

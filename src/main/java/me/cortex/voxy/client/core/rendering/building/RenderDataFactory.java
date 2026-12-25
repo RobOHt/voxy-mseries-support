@@ -251,8 +251,11 @@ public class RenderDataFactory {
             me.cortex.voxy.client.core.gpu.RenderBackendFactory.get().getType()
                     == me.cortex.voxy.client.core.gpu.BackendType.METAL;
     public static final boolean EMIT_OCCUPANCY = METAL && !"0".equals(System.getenv("VOXY_LOD_AO"));
-    /** Coarser levels are far enough that a one-block occlusion band is below a pixel. */
-    private static final int OCCUPANCY_MAX_LEVEL = parseEnvInt("VOXY_LOD_AO_LEVELS", 2);
+    /** Coarser levels are far enough that a one-block occlusion band is below a pixel.
+     *  Default 0 on Metal keeps seamless corner AO right at the Sodium border (LOD 0)
+     *  while cutting occupancy memory ~70% and letting LOD 1+ take the 3x faster GPU path.
+     *  Set VOXY_LOD_AO_LEVELS=2 to restore AO on coarser LODs. */
+    private static final int OCCUPANCY_MAX_LEVEL = parseEnvInt("VOXY_LOD_AO_LEVELS", 0);
 
     private boolean buildOccupancy(int acquiredNeighbors) {
         boolean any = false;

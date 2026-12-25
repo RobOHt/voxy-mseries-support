@@ -22,7 +22,7 @@ import me.cortex.voxy.common.Logger;
  * read the LOD depth after the pass or draw into several planes, and keep one sample. The GL backend
  * never reaches this class.
  *
- * <p>{@code VOXY_LOD_MSAA}: samples, default 4; {@code 1} (or {@code 0}) is the kill switch.
+ * <p>{@code VOXY_LOD_MSAA}: samples, default 1 (off for peak M-series FPS); {@code 4} enables 4× MSAA.
  */
 public final class MetalLodMsaa implements AutoCloseable {
     public static final int SAMPLES = parseSamples(System.getenv("VOXY_LOD_MSAA"));
@@ -37,12 +37,12 @@ public final class MetalLodMsaa implements AutoCloseable {
     private boolean loggedSkip;
 
     private static int parseSamples(String v) {
-        if (v == null || v.isBlank()) return 4;
+        if (v == null || v.isBlank()) return 1;
         try {
             int n = Integer.parseInt(v.trim());
             return n <= 1 ? 1 : Math.min(n, 8);
         } catch (NumberFormatException e) {
-            return 4;
+            return 1;
         }
     }
 

@@ -30,10 +30,61 @@ public final class MetalDepthRestore {
             PipelineState.BlendState.OPAQUE,
             PipelineState.RasterState.NO_CULL);
 
+    private static final String MSL_VS = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            vertex VOut main0(uint vid [[vertex_id]]) {
+                float2 p = float2((vid & 1u) * 2.0f, (vid & 2u) * 1.0f);
+                VOut o;
+                o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+                return o;
+            }
+            """;
+
+    private static final String MSL_FS_DIRECT = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            struct FOut { float depth [[depth(any)]]; };
+            fragment FOut main0(VOut in [[stage_in]], depth2d<float, access::read> srcDepth [[texture(0)]]) {
+                FOut o;
+                o.depth = srcDepth.read(uint2(in.pos.xy));
+                return o;
+            }
+            """;
+
     private final Map<Integer, IGpuPipeline> pipelineByWidth = new HashMap<>();
+    private IGpuPipeline directTexPipeline;
 
     public MetalDepthRestore(RenderBackend backend) {
-        // Pipelines built lazily per width in render().
+        // Pipelines built lazily in render().
+    }
+
+    private IGpuPipeline directPipeline(RenderBackend backend) {
+        if (this.directTexPipeline == null) {
+            this.directTexPipeline = backend.createGraphicsPipeline(new GraphicsPipelineDesc(
+                    MSL_VS, MSL_FS_DIRECT, null, null,
+                    0, VertexLayout.EMPTY, DEPTH_ALWAYS_WRITE,
+                    "MetalDepthRestore.directTex"));
+        }
+        return this.directTexPipeline;
+    }
+
+    /** Zero-blit restore: reads {@code srcDepthTex} directly via depth2d into {@code depthTarget}. */
+    public void renderFromDepthTex(RenderBackend backend, IGpuTexture srcDepthTex,
+                                   IGpuTexture depthTarget, int width, int height) {
+        var pass = RenderPassDesc.builder(width, height)
+                .depthAttachment(depthTarget, 0,
+                        RenderPassDesc.LoadAction.DONT_CARE,
+                        RenderPassDesc.StoreAction.STORE, 1.0f)
+                .build();
+        try (RenderEncoder enc = backend.beginRenderPass(pass)) {
+            enc.setPipeline(this.directPipeline(backend));
+            enc.setTexture(0, srcDepthTex);
+            enc.setViewport(0, 0, width, height, 0, 1);
+            enc.draw(RenderEncoder.PRIMITIVE_TRIANGLE_STRIP, 0, 4, 1, 0);
+        }
     }
 
     private IGpuPipeline pipeline(RenderBackend backend, int width) {
@@ -68,5 +119,9 @@ public final class MetalDepthRestore {
     public void close() {
         this.pipelineByWidth.values().forEach(IGpuPipeline::close);
         this.pipelineByWidth.clear();
+        if (this.directTexPipeline != null) {
+            this.directTexPipeline.close();
+            this.directTexPipeline = null;
+        }
     }
 }

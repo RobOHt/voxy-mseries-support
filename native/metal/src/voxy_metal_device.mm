@@ -105,3 +105,20 @@ Java_me_cortex_voxy_client_core_metal_MetalNative_mtlCommandBufferGetStatus(
         return (jint)[cmdBuf status];
     }
 }
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_me_cortex_voxy_client_core_metal_MetalNative_mtlCommandBufferGetGpuDurationMs(
+        JNIEnv *, jclass, jlong cmdBufHandle) {
+    @autoreleasepool {
+        if (cmdBufHandle == 0) return 0.0;
+        id<MTLCommandBuffer> cmdBuf = voxy_handle_cast<id<MTLCommandBuffer>>(cmdBufHandle);
+        if (@available(macOS 10.15, *)) {
+            CFTimeInterval start = [cmdBuf GPUStartTime];
+            CFTimeInterval end = [cmdBuf GPUEndTime];
+            if (end > start && start > 0.0) {
+                return (jdouble)((end - start) * 1000.0);
+            }
+        }
+        return 0.0;
+    }
+}

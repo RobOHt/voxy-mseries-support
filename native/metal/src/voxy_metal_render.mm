@@ -334,14 +334,54 @@ Java_me_cortex_voxy_client_core_metal_MetalNative_mtlRenderEncoderDrawIndexedInd
         // Never read or draw past the indirect buffer (the Java loop relied on
         // the caller's clamp; one msgSend outside the loop makes it explicit).
         const NSUInteger len = indirectBuffer.length;
+        static const bool useDirect = []() {
+            const char *v = getenv("VOXY_METAL_DIRECT_DRAW");
+            return v == nullptr || strcmp(v, "0") != 0;
+        }();
+        const NSUInteger indexBytes = ((MTLIndexType)indexType == MTLIndexTypeUInt16) ? 2 : 4;
+        uint32_t lastBaseInstance = 0;
+        bool hasLastBi = false;
+        if (useDirect && contents != nullptr && stride >= 20) {
+            for (jint i = 0; i < commandCount; i++) {
+                NSUInteger cmdOffset = (NSUInteger)firstCommandOffset + (NSUInteger)i * (NSUInteger)stride;
+                if (cmdOffset + 20 > len) break;
+                uint32_t cmd[5];
+                memcpy(cmd, contents + cmdOffset, sizeof(cmd));
+                uint32_t count = cmd[0];
+                uint32_t instanceCount = cmd[1];
+                if (count == 0 || instanceCount == 0) continue;
+                uint32_t firstIndex = cmd[2];
+                int32_t baseVertex = (int32_t)cmd[3];
+                uint32_t baseInstance = cmd[4];
+                if (!hasLastBi || baseInstance != lastBaseInstance) {
+                    lastBaseInstance = baseInstance;
+                    hasLastBi = true;
+                    perDraw[0] = baseInstance;
+                    [encoder setVertexBytes:perDraw length:sizeof(perDraw) atIndex:(NSUInteger)biBindingIndex];
+                }
+                [encoder drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                                    indexCount:(NSUInteger)count
+                                     indexType:(MTLIndexType)indexType
+                                   indexBuffer:indexBuffer
+                             indexBufferOffset:(NSUInteger)indexBufferOffset + (NSUInteger)firstIndex * indexBytes
+                                 instanceCount:(NSUInteger)instanceCount
+                                    baseVertex:(NSInteger)baseVertex
+                                  baseInstance:(NSUInteger)baseInstance];
+            }
+            return;
+        }
         for (jint i = 0; i < commandCount; i++) {
             NSUInteger cmdOffset = (NSUInteger)firstCommandOffset + (NSUInteger)i * (NSUInteger)stride;
             if (cmdOffset + (NSUInteger)stride > len) break;
             if (contents != nullptr) {
                 uint32_t baseInstance;
                 memcpy(&baseInstance, contents + cmdOffset + 16, sizeof(baseInstance));
-                perDraw[0] = baseInstance;
-                [encoder setVertexBytes:perDraw length:sizeof(perDraw) atIndex:(NSUInteger)biBindingIndex];
+                if (!hasLastBi || baseInstance != lastBaseInstance) {
+                    lastBaseInstance = baseInstance;
+                    hasLastBi = true;
+                    perDraw[0] = baseInstance;
+                    [encoder setVertexBytes:perDraw length:sizeof(perDraw) atIndex:(NSUInteger)biBindingIndex];
+                }
             }
             [encoder drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                                  indexType:(MTLIndexType)indexType
@@ -495,6 +535,9 @@ Java_me_cortex_voxy_client_core_metal_MetalNative_mtlNewSamplerDescriptor(JNIEnv
     @autoreleasepool {
         MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
         if (desc == nil) return 0;
+        // Metal 3.0 argument buffers (GPU-driven ICB) require supportArgumentBuffers=YES
+        // on samplers so sampler.gpuResourceID is valid. Zero overhead for direct binds.
+        desc.supportArgumentBuffers = YES;
         return voxy_handle_from(desc);
     }
 }

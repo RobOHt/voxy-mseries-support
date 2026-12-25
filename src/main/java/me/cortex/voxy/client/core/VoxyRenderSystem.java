@@ -104,17 +104,17 @@ public class VoxyRenderSystem {
     // the whole session. Full burst from 128, and hold the burst until the
     // backlog is basically empty (8).
     private static final int BAKE_BURST_HIGH = 128;
-    private static final int BAKE_BURST_LOW = 8;
+    private static final int BAKE_BURST_LOW = 32;
     private boolean bakeWarmupActive;
     private int bakeWarmupTransitions;
 
     private static long parseBakeWarmupNs() {
         String v = System.getenv("VOXY_BAKE_WARMUP_MS");
-        if (v == null || v.isBlank()) return 8_000_000L;
+        if (v == null || v.isBlank()) return 2_000_000L;
         try {
             return (long) (Float.parseFloat(v.trim()) * 1_000_000L);
         } catch (NumberFormatException e) {
-            return 8_000_000L;
+            return 2_000_000L;
         }
     }
 
@@ -193,14 +193,7 @@ public class VoxyRenderSystem {
         // report. Values above 128 can only come from that disabled loop
         // (the config UI stays well below it), so reset them to the
         // default 64. Metal-only guard keeps GL behaviour untouched.
-        if (me.cortex.voxy.client.core.gpu.RenderBackendFactory.get().getType()
-                != me.cortex.voxy.client.core.gpu.BackendType.OPENGL
-                && VoxyConfig.CONFIG.subDivisionSize > 128f) {
-            Logger.warn("[Metal] sub_division_size drifted to " + VoxyConfig.CONFIG.subDivisionSize
-                    + " (residue of the disabled FPS auto-balancer) — resetting to 64 for full LOD detail");
-            VoxyConfig.CONFIG.subDivisionSize = 64f;
-            VoxyConfig.CONFIG.save();
-        }
+        // Allow user-chosen sub_division_size values above 128 without resetting to 64.
 
         //Fking HATE EVERYTHING AAAAAAAAAAAAAAAA
         int[] oldBufferBindings = new int[10];
@@ -617,6 +610,11 @@ public class VoxyRenderSystem {
             lastFrameM00 = m00Now;
         }
 
+        if (viewport.width != width || viewport.height != height) {
+            // Drain any in-flight async Metal frame before Viewport.update()
+            // resizes and frees depthBoundingBuffer.
+            this.pipeline.drainPendingMetalRender();
+        }
         viewport
                 .setVanillaProjection(matrices.projection())
                 .setProjection(projection)

@@ -22,6 +22,11 @@ layout(binding = SCENE_UNIFORM_BINDING, std430) restrict readonly buffer SceneUn
     uint renderQueueMaxSize;
     uint frameId;
     uint requestQueueSize;
+#ifdef METAL_TEMPORAL_HIZ
+    uint hizValid;
+    mat4 hizVP;
+    vec4 hizCamDelta;
+#endif
 };
 
 #import <voxy:lod/hierarchical/queue.glsl>

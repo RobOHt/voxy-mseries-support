@@ -112,7 +112,7 @@ public final class VxContractInjector {
      *  VOXY_VX_LOD_LONG_SHADOWS=0 kills; VOXY_VX_LOD_SHADOW_DIM=<f> sets the
      *  max darkening factor; VOXY_VX_LOD_SHADOW_STEPS=<n> the tap count. */
     private static final boolean VX_LOD_LONG_SHADOWS =
-            !"0".equals(System.getenv("VOXY_VX_LOD_LONG_SHADOWS"));
+            "1".equals(System.getenv("VOXY_VX_LOD_LONG_SHADOWS"));
     private static final float VX_LOD_SHADOW_DIM = parseEnvF("VOXY_VX_LOD_SHADOW_DIM", 0.55f);
     private static final int VX_LOD_SHADOW_STEPS =
             Math.max(4, Math.min(24, (int) parseEnvF("VOXY_VX_LOD_SHADOW_STEPS", 12f)));

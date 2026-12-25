@@ -68,6 +68,12 @@ public class HierarchicalOcclusionTraverser {
     private final RenderGenerationService meshGen;
 
     private final IGpuBuffer requestBuffer;
+    /** Second request queue buffer for Metal double-buffered async readback (eliminates WAIT #1). */
+    private final IGpuBuffer requestBufferB;
+    private int metalRequestSlot = 0;
+    private boolean metalHasPrevRequest = false;
+    private static final boolean HOT_ASYNC_READBACK = !"0".equals(System.getenv("VOXY_HOT_ASYNC_READBACK"));
+    private static boolean hotAsyncLogged = false;
 
     private final IGpuBuffer nodeBuffer;
     private final IGpuBuffer uniformBuffer = RenderBackendFactory.get().createBuffer(1024).zero();
@@ -125,6 +131,9 @@ public class HierarchicalOcclusionTraverser {
         this.nodeManager = nodeManager;
         this.meshGen = meshGen;
         this.requestBuffer = RenderBackendFactory.get().createBuffer(MAX_REQUEST_QUEUE_SIZE * 8L + 8).zero();
+        this.requestBufferB = (this.backend.getType() == me.cortex.voxy.client.core.gpu.BackendType.METAL && HOT_ASYNC_READBACK)
+                ? RenderBackendFactory.get().createBuffer(MAX_REQUEST_QUEUE_SIZE * 8L + 8).zero()
+                : null;
         this.nodeBuffer = RenderBackendFactory.get().createBuffer(nodeManager.maxNodeCount * 16L).fill(-1);
 
         this.traversal = this.backend.createComputePipeline(new ComputePipelineDesc(
@@ -157,6 +166,9 @@ public class HierarchicalOcclusionTraverser {
         if (RenderStatistics.enabled) {
             m.put("HAS_STATISTICS", "");
             m.put("STATISTICS_BUFFER_BINDING", Integer.toString(STATISTICS_BUFFER_BINDING));
+        }
+        if (RenderBackendFactory.get().getType() != me.cortex.voxy.client.core.gpu.BackendType.OPENGL) {
+            m.put("METAL_TEMPORAL_HIZ", "");
         }
         return m;
     }
@@ -393,8 +405,42 @@ public class HierarchicalOcclusionTraverser {
                 }
             }
             MemoryUtil.memPutInt(ptr, Math.max(0, Math.min(MAX_REQUEST_QUEUE_SIZE, requestSize))); ptr += 4;
+            if (!isGlBackend) {
+                var hiz = viewport.hiZBuffer;
+                boolean hizOk = METAL_HIZ && hiz != null && hiz.isMetalHizReady()
+                        && hiz.getMetalHizSrcW() == viewport.width
+                        && hiz.getMetalHizSrcH() == viewport.height;
+                float dx = 0f, dy = 0f, dz = 0f;
+                if (hizOk) {
+                    double ddx = viewport.cameraX - hiz.getMetalHizCamX();
+                    double ddy = viewport.cameraY - hiz.getMetalHizCamY();
+                    double ddz = viewport.cameraZ - hiz.getMetalHizCamZ();
+                    if (ddx * ddx + ddy * ddy + ddz * ddz > 9.0) {
+                        hizOk = false;
+                    } else {
+                        dx = (float) ddx;
+                        dy = (float) ddy;
+                        dz = (float) ddz;
+                    }
+                }
+                MemoryUtil.memPutInt(ptr, hizOk ? 1 : 0); ptr += 4;
+                if (hizOk) {
+                    JomlCompat.put(hiz.getMetalHizVP(), ptr);
+                } else {
+                    JomlCompat.put(viewport.MVP, ptr);
+                }
+                ptr += 4 * 4 * 4;
+                MemoryUtil.memPutFloat(ptr, dx);
+                MemoryUtil.memPutFloat(ptr + 4, dy);
+                MemoryUtil.memPutFloat(ptr + 8, dz);
+                MemoryUtil.memPutFloat(ptr + 12, 0.0f);
+                ptr += 16;
+            }
         }
     }
+
+    /** Kill switch for Metal temporal HiZ occlusion culling (default ON; VOXY_HIZ=0 disables). */
+    public static final boolean METAL_HIZ = !"0".equals(System.getenv("VOXY_HIZ"));
 
     public void doTraversal(Viewport<?> viewport) {
         this.uploadUniform(viewport);
@@ -467,13 +513,15 @@ public class HierarchicalOcclusionTraverser {
             // hazard-tracked barriers on Metal, covering indirect args.
             // VOXY_HOT_SERIALIZE=1 additionally submits+waits per iteration
             // (diagnostic only — costs up to 7 waits/frame).
+            IGpuBuffer activeReqBuf = (this.requestBufferB != null && this.metalRequestSlot == 1)
+                    ? this.requestBufferB : this.requestBuffer;
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 long pushAddr = stack.nmalloc(4);
                 for (int iter = 0; iter < MAX_ITERATIONS; iter++) {
                     try (ComputeEncoder encoder = this.backend.beginComputePass()) {
                         encoder.setPipeline(this.traversal);
                         encoder.setBuffer(SCENE_UNIFORM_BINDING, this.uniformBuffer, 0);
-                        encoder.setBuffer(REQUEST_QUEUE_BINDING, this.requestBuffer, 0);
+                        encoder.setBuffer(REQUEST_QUEUE_BINDING, activeReqBuf, 0);
                         encoder.setBuffer(RENDER_QUEUE_BINDING, viewport.getRenderList(), 0);
                         encoder.setBuffer(NODE_DATA_BINDING, this.nodeBuffer, 0);
                         encoder.setBuffer(NODE_QUEUE_META_BINDING, this.queueMetaBuffer, 0);
@@ -572,13 +620,29 @@ public class HierarchicalOcclusionTraverser {
     private void downloadResetRequestQueue() {
         if (this.backend.getType() == me.cortex.voxy.client.core.gpu.BackendType.METAL
                 && this.requestBuffer instanceof me.cortex.voxy.client.core.metal.MetalBuffer metalBuffer) {
-            // Metal encodes traversal into the backend's active command buffer,
-            // while DownloadStream uses a separate blit command buffer. If we
-            // schedule a DownloadStream read before submitting traversal, the
-            // readback sees the previous frame's zeroed queue and no child LOD
-            // requests are ever created. Shared-storage Metal buffers are CPU
-            // readable after submit(), so read the queue directly and then
-            // clear it for the next frame.
+            if (!hotAsyncLogged) {
+                hotAsyncLogged = true;
+                Logger.info(this.requestBufferB != null
+                        ? "[Metal] HOT request readback: async double-buffered ON (eliminates WAIT #1; VOXY_HOT_ASYNC_READBACK=0 reverts)"
+                        : "[Metal] HOT request readback: synchronous (VOXY_HOT_ASYNC_READBACK=0)");
+            }
+            if (this.requestBufferB != null && !HOT_SERIALIZE) {
+                // Double-buffered async readback (L2): read the PREVIOUS frame's
+                // request buffer (already GPU-complete from the prior frame's
+                // compute submit) without stalling between HOT and buildDrawCalls.
+                if (this.metalHasPrevRequest) {
+                    IGpuBuffer prevReqBuf = (this.metalRequestSlot == 1) ? this.requestBuffer : this.requestBufferB;
+                    if (prevReqBuf instanceof me.cortex.voxy.client.core.metal.MetalBuffer prevMb) {
+                        DIAG_REQUEST_DIRECT_READ_COUNT.incrementAndGet();
+                        this.forwardDownloadResult(prevMb.getContentsPtr(), prevMb.size());
+                        prevReqBuf.zeroRange(0, 4);
+                    }
+                }
+                this.metalRequestSlot ^= 1;
+                this.metalHasPrevRequest = true;
+                return;
+            }
+            // Synchronous fallback (VOXY_HOT_ASYNC_READBACK=0 or VOXY_HOT_SERIALIZE=1).
             if (me.cortex.voxy.client.core.util.FrameTiming.ENABLED) {
                 long tFT = System.nanoTime();
                 this.backend.submit();
@@ -624,6 +688,7 @@ public class HierarchicalOcclusionTraverser {
     public void free() {
         this.traversal.close();
         this.requestBuffer.free();
+        if (this.requestBufferB != null) this.requestBufferB.free();
         this.nodeBuffer.free();
         this.uniformBuffer.free();
         this.statisticsBuffer.free();

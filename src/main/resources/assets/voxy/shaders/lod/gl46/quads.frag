@@ -454,18 +454,73 @@ void main() {
     #endif
     #endif
 
+#if defined(VOXY_METAL_BI_FIX) && defined(VOXY_LOD_PLANT_EDGEFADE)
+    // Taken before any Metal early-discard so screen-space derivatives remain
+    // in uniform control flow across the 2x2 pixel quad.
+    vec2 voxyTexDx = dFdx(uv);
+    vec2 voxyTexDy = dFdy(uv);
+#endif
+
+#if defined(VOXY_METAL_BI_FIX) && !defined(VOXY_NO_DEPTH_BOUND) && !defined(VOXY_BOUND_DEBUG)
+    // Early chunk-bound reject on Metal: discards LOD fragments occluded by
+    // Sodium's loaded terrain BEFORE atlasFaceGrid(), log2(), and sampling the
+    // 48 MB blockModelAtlas (skips 40-60% of pixels on typical views).
+#ifdef VOXY_METAL_BOUND_SSBO
+    float voxyEarlyBoundDepth = boundDepths[uint(gl_FragCoord.y) * boundWidth + uint(gl_FragCoord.x)];
+#else
+    float voxyEarlyBoundDepth = texelFetch(depthTex, ivec2(gl_FragCoord.xy), 0).r;
+#endif
+    if (gl_FragCoord.z < voxyEarlyBoundDepth) {
+        discard;
+        return;
+    }
+#if !defined(PATCHED_SHADER_ALLOW_DERIVATIVES) && (defined(VOXY_LOD_DIST_MIP) || defined(VOXY_LOD_FIXED_MIP) || defined(VOXY_NO_ATLAS))
+    // When gl_HelperInvocation is referenced anywhere in this shader, SPIRV-Cross
+    // translates `discard;` to `gl_HelperInvocation = true, discard_fragment();`
+    // and `if (gl_HelperInvocation) return;` to `if (gl_HelperInvocation) { break; }`.
+    // Because voxyTexDx/voxyTexDy were already taken above (and distance-mip does
+    // not use screen-space derivatives), breaking here makes both off-triangle
+    // helper lanes and bound-occluded pixels genuinely skip atlas sampling.
+    if (gl_HelperInvocation) {
+        return;
+    }
+#endif
+#endif
+
+#ifdef VOXY_METAL_BI_FIX
+    vec2 voxyModUv = modf(uv, tile);
+    if (any(notEqual(clamp(tile, vec2(0), vec2((interData.x>>8)&0xFu, (interData.x>>12)&0xFu)), tile))) {
+        discard;
+        return;
+    }
+    vec2 voxyFaceGrid = atlasFaceGrid();
+    uint voxyModelId = getModelId();
+#ifndef VOXY_NO_ATLAS
+    if (float(voxyModelId >> 8) * 2.0 >= voxyFaceGrid.y) {
+        discard;
+        return;
+    }
+#endif
+#if !defined(PATCHED_SHADER_ALLOW_DERIVATIVES) && (defined(VOXY_LOD_DIST_MIP) || defined(VOXY_LOD_FIXED_MIP) || defined(VOXY_NO_ATLAS))
+    if (gl_HelperInvocation) {
+        return;
+    }
+#endif
+    uint voxyFace = getFace();
+    vec2 voxyCell = vec2(voxyModelId & 255u, voxyModelId >> 8);
+    vec2 texPos = (voxyModUv + voxyCell * vec2(3.0, 2.0) + vec2(voxyFace >> 1, voxyFace & 1u)) / voxyFaceGrid;
+    vec4 colour;
+#else
     vec2 uv2 = modf(uv, tile) / atlasFaceGrid();
     vec4 colour;
     vec2 texPos = uv2 + getBaseUV();
-#if defined(VOXY_METAL_BI_FIX) && !defined(VOXY_NO_ATLAS)
-    if (float(getModelId() >> 8) * 2.0 >= atlasFaceGrid().y) discard;
-#endif
 #ifdef VOXY_LOD_PLANT_EDGEFADE
     // Taken here, before the gl_HelperInvocation early return below, so the
     // derivatives are defined (see the plant edge test in the cutout block).
     // Use unwrapped face coordinates so atlas growth cannot change edge visibility.
     vec2 voxyTexDx = dFdx(uv);
     vec2 voxyTexDy = dFdy(uv);
+#endif
 #endif
 
 #ifdef VOXY_NO_ATLAS
@@ -604,12 +659,14 @@ void main() {
     #endif
     //#endif
 
+#ifndef VOXY_METAL_BI_FIX
     if (any(notEqual(clamp(tile, vec2(0), vec2((interData.x>>8)&0xFu, (interData.x>>12)&0xFu)), tile))) {
         discard;
         return;
     }
+#endif
 
-#ifndef VOXY_NO_DEPTH_BOUND
+#if !defined(VOXY_NO_DEPTH_BOUND) && (!defined(VOXY_METAL_BI_FIX) || defined(VOXY_BOUND_DEBUG))
     //Check the minimum bounding texture and ensure we are greater than it.
     // M13 chunk 1 split: this used to live under `#ifndef VOXY_NO_ATLAS` so
     // the atlas-disabled debug path also skipped the depth-bounding check.
@@ -690,7 +747,7 @@ void main() {
     // as upstream does for every cutout face.
     if (useDiscard() && (textureLod(blockModelAtlas, texPos, 0).a <= 0.1f
             || (((interData.x >> 1u) & 1u) == 0u
-                && textureLod(blockModelAtlas, texPos, voxyCutoutLod).a <= VOXY_LOD_MIP_DISCARD_ALPHA))) {
+                && colour.a <= VOXY_LOD_MIP_DISCARD_ALPHA))) {
     #else
     if (useDiscard() && (textureLod(blockModelAtlas, texPos, 0).a <= 0.1f)) {
     #endif

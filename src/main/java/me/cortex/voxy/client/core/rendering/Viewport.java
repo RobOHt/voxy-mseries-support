@@ -33,6 +33,13 @@ public abstract class Viewport <A extends Viewport<A>> {
      */
     public me.cortex.voxy.client.core.gpu.IGpuBuffer metalBoundReadBuffer;
     /**
+     * Metal only (L10 zero-blit): R32F Private texture written directly by
+     * ChunkBoundRenderer so quads.frag reads the bound mask via 2D tiled
+     * texelFetch (no 8 MB copyTextureToBuffer blit, no depth attachment store).
+     * Owned/resized by ChunkBoundRenderer; null on GL or under VOXY_METAL_BOUND_SSBO=1.
+     */
+    public me.cortex.voxy.client.core.gpu.IGpuTexture metalBoundR32fTex;
+    /**
      * Metal only (H23 staircase cut): one bit per 16³ section Sodium draws this frame for this
      * viewport's camera, world-anchored and wrapped (x, z mod 128, y mod 64), read by quads.frag's
      * VOXY_TRANS_STAIR_CUT. {@link #metalStairBitsUploaded} is the CPU copy of what the buffer
@@ -100,6 +107,10 @@ public abstract class Viewport <A extends Viewport<A>> {
         if (this.metalBoundReadBuffer != null) {
             this.metalBoundReadBuffer.free();
             this.metalBoundReadBuffer = null;
+        }
+        if (this.metalBoundR32fTex != null) {
+            this.metalBoundR32fTex.free();
+            this.metalBoundR32fTex = null;
         }
         if (this.metalStairBitsBuffer != null) {
             this.metalStairBitsBuffer.free();

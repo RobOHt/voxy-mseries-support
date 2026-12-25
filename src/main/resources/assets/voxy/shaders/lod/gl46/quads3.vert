@@ -41,7 +41,7 @@ layout(location = 1) out vec2 uv;
 // as inline constant bytes at buffer index 6 via setVertexBytes before each
 // drawIndexedPrimitives:indirectBuffer:. The shader reads it from this UBO
 // (gated by VOXY_METAL_BI_FIX which MDIC injects on non-GL backends).
-#ifdef VOXY_METAL_BI_FIX
+#if defined(VOXY_METAL_BI_FIX) && !defined(VOXY_METAL_ICB)
 layout(binding = 6, std140) uniform VoxyMetalPerDrawUBO {
     uint voxyMetalDrawIndex;
 };
@@ -99,7 +99,7 @@ void main() {
     taaOffset = taaShift();
 
     QuadData quad;
-#ifdef VOXY_METAL_BI_FIX
+#if defined(VOXY_METAL_BI_FIX) && !defined(VOXY_METAL_ICB)
     // Replace gl_BaseInstance with the per-draw value pushed via Metal's
     // setVertexBytes (see workaround note above the UBO declaration).
     uint baseInstanceFix = voxyMetalDrawIndex;

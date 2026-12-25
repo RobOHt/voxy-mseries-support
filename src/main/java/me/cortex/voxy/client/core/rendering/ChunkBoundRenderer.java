@@ -89,6 +89,10 @@ public class ChunkBoundRenderer {
     /** SSBO binding for the chunk-position array. */
     private static final int CHUNK_POS_BINDING = 1;
 
+    /** Kill switch for zero-blit R32F bound mask on Metal (VOXY_METAL_BOUND_SSBO=1 reverts to 8 MB SSBO blit). */
+    public static final boolean METAL_BOUND_R32F =
+            !"1".equals(System.getenv("VOXY_METAL_BOUND_SSBO"));
+
     /** Kill switch for the trans-only coverage-epsilon split (default ON on Metal). */
     private static final boolean TRANS_SPLIT =
             !"0".equals(System.getenv("VOXY_BOUND_TRANS_SPLIT"));
@@ -542,6 +546,13 @@ public class ChunkBoundRenderer {
 
         Map<String, String> defines = new LinkedHashMap<>();
         if (taa != null) defines.put("TAA", "");
+        boolean useMetalR32f = METAL_BOUND_R32F
+                && RenderBackendFactory.get().getType() != me.cortex.voxy.client.core.gpu.BackendType.OPENGL;
+        if (useMetalR32f) {
+            defines.put("VOXY_BOUND_R32F", "");
+            Logger.info("[Metal-LODTEST] bound-mask zero-blit R32F texture ON (eliminates 8 MB depth blit + SSBO cache thrash; VOXY_METAL_BOUND_SSBO=1 reverts)");
+        }
+        int metalColorFmt = useMetalR32f ? org.lwjgl.opengl.GL30C.GL_R32F : 0;
 
         // Baked pipeline state is Metal-effective only — the GL render() path
         // sets raw GL state around its draws and GlGraphicsPipeline ignores
@@ -563,7 +574,7 @@ public class ChunkBoundRenderer {
                 vert, frag, defines,
                 null, null,           // no MSL — runtime compiler produces on Metal
                 null, null,           // no SPIRV — runtime compiler produces on Vulkan
-                0,                    // no color format — depth-only pass (precedent: HiZBuffer.blit)
+                metalColorFmt,        // R32F color on Metal zero-blit path, 0 (depth-only) on GL/SSBO fallback
                 VertexLayout.EMPTY,   // gl_VertexID + gl_InstanceID + gl_BaseInstance drive the math
                 metalState,           // GL ignores this; render() manages raw GL state itself
                 "ChunkBoundRenderer.raster"));
@@ -576,7 +587,7 @@ public class ChunkBoundRenderer {
                     vert, frag, epsDefines,
                     null, null,
                     null, null,
-                    0,
+                    metalColorFmt,
                     VertexLayout.EMPTY,
                     metalState,
                     "ChunkBoundRenderer.rasterEps"));
@@ -810,7 +821,7 @@ public class ChunkBoundRenderer {
             this.updateStairMap(viewport, maskRadius, false);
         }
 
-        try (RenderEncoder encoder = backend.beginRenderPass(boundDepthPass(viewport))) {
+        try (RenderEncoder encoder = backend.beginRenderPass(boundDepthPass(viewport, backend))) {
             if (count > 0) {
                 encoder.setPipeline(this.rasterPipeline);
                 encoder.setViewport(0, 0, viewport.width, viewport.height, 0, 1);
@@ -833,7 +844,9 @@ public class ChunkBoundRenderer {
             }
         }
 
-        exportBoundMaskMetal(viewport, backend);
+        if (!METAL_BOUND_R32F) {
+            exportBoundMaskMetal(viewport, backend);
+        }
     }
 
     /**
@@ -844,10 +857,13 @@ public class ChunkBoundRenderer {
      */
     public void clearMetal(Viewport<?> viewport) {
         if (viewport.width <= 0 || viewport.height <= 0) return; // mirrors runPipelineMetal's guard
-        try (RenderEncoder ignored = RenderBackendFactory.get().beginRenderPass(boundDepthPass(viewport))) {
+        RenderBackend backend = RenderBackendFactory.get();
+        try (RenderEncoder ignored = backend.beginRenderPass(boundDepthPass(viewport, backend))) {
             // no draws — the CLEAR load action does the fill
         }
-        exportBoundMaskMetal(viewport, RenderBackendFactory.get());
+        if (!METAL_BOUND_R32F) {
+            exportBoundMaskMetal(viewport, backend);
+        }
         if (this.stairActive) {
             // an empty mask means no section is drawn: the staircase cut must not bite either
             this.updateStairMap(viewport, 0f, true);
@@ -1001,7 +1017,28 @@ public class ChunkBoundRenderer {
                 viewport.width, viewport.height, 16);
     }
 
-    private static RenderPassDesc boundDepthPass(Viewport<?> viewport) {
+    private static RenderPassDesc boundDepthPass(Viewport<?> viewport, RenderBackend backend) {
+        if (METAL_BOUND_R32F) {
+            var r32f = viewport.metalBoundR32fTex;
+            if (r32f == null || r32f.getWidth() != viewport.width || r32f.getHeight() != viewport.height) {
+                if (r32f != null) r32f.free();
+                r32f = backend.createTexture()
+                        .store(org.lwjgl.opengl.GL30C.GL_R32F, 1, viewport.width, viewport.height)
+                        .name("VoxyBoundMaskR32F");
+                viewport.metalBoundR32fTex = r32f;
+            }
+            // Depth attachment stays tile-local (DONT_CARE store) while the winning GREATER
+            // depth writes directly to the R32F texture — zero blit, zero depth RAM writeback.
+            return RenderPassDesc.builder(viewport.width, viewport.height)
+                    .addColorAttachment(r32f, 0,
+                            RenderPassDesc.LoadAction.CLEAR,
+                            RenderPassDesc.StoreAction.STORE,
+                            0.0f, 0.0f, 0.0f, 0.0f)
+                    .depthAttachment(viewport.depthBoundingBuffer.getDepthTex(), 0,
+                            RenderPassDesc.LoadAction.CLEAR,
+                            RenderPassDesc.StoreAction.DONT_CARE, 0.0f)
+                    .build();
+        }
         return RenderPassDesc.builder(viewport.width, viewport.height)
                 .depthAttachment(viewport.depthBoundingBuffer.getDepthTex(), 0,
                         RenderPassDesc.LoadAction.CLEAR,
